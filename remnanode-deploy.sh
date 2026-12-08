@@ -2180,6 +2180,10 @@ created = {}
 # Шаблон Xray JSON для хостов входа: госсайты — напрямую с устройства клиента.
 # Если шаблон с таким именем уже есть — берём его как есть (его могли дописать
 # руками), иначе создаём.
+# Банки и их антифрод грузят часть запросов с доменов не в .ru. Если они идут через VPN,
+# банк видит страницу с российского IP, а проверки — с иностранного, и блокирует вход.
+BANK_DIRECT = ["domain:tbank-online.com", "domain:skcrtxr.com", "domain:tinkoff.com",
+               "domain:sberbank.com", "domain:alfabank.com", "domain:vtb.com"]
 CASCADE_TPL_JSON = {
     "dns": {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIP"},
     "routing": {
@@ -2191,7 +2195,7 @@ CASCADE_TPL_JSON = {
             {"ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
                     "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10", "::1/128"],
              "outboundTag": "direct"},
-            {"domain": ["domain:gosuslugi.ru", "domain:gu-st.ru", "domain:gov.ru"],
+            {"domain": ["domain:gosuslugi.ru", "domain:gu-st.ru", "domain:gov.ru"] + BANK_DIRECT,
              "outboundTag": "direct"},
             {"network": "tcp,udp", "outboundTag": "proxy"},
         ]},
@@ -2221,7 +2225,7 @@ def split_tpl():
         {"domain": ["domain:ru", "domain:su", "domain:xn--p1ai", "domain:yandex.com", "domain:yandex.net",
                     "domain:yastatic.net", "domain:ya.ru", "domain:vk.com", "domain:vk.ru", "domain:userapi.com",
                     "domain:vkuser.net", "domain:mycdn.me", "domain:ozone.ru", "domain:wbstatic.net",
-                    "domain:wbbasket.ru"], "outboundTag": "direct"},
+                    "domain:wbbasket.ru"] + BANK_DIRECT, "outboundTag": "direct"},
         {"ip": ["geoip:ru"], "outboundTag": "direct"},
         {"network": "tcp,udp", "outboundTag": "proxy"}]
     t = json.loads(json.dumps(CASCADE_TPL_JSON))
