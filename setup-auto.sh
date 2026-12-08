@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  setup-auto.sh — хост «Автовыбор» + приведение хостов и шаблонов в порядок
+#
+#  Через API панели:
+#    • шаблон «auto»: в балансировщик попадают ТОЛЬКО хосты «<флаг> XX | Reality XHTTP»,
+#      проверка раз в 5 минут и по очереди (не всплеск рукопожатий каждые 30 с);
+#    • шаблоны «auto», «Split RU», «Cascade RU»: domainStrategy IPOnDemand
+#      (с IPIfNonMatch правило geoip:ru для доменов не срабатывало);
+#    • хосты «… | Reality XHTTP» — скрыты (живут только внутри автовыбора),
+#      остальные хосты без шаблона получают «Split RU»;
+#    • создаёт хост «🇪🇺 Автовыбор», если его нет.
+#  Запуск (на любом сервере):
+#     PANEL_URL=panel.example.com bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/setup-auto.sh)
+#  Переменные: API_TOKEN (иначе /root/.rw_node_token), DRY_RUN=1, KEEP_XHTTP_VISIBLE=1
+# =============================================================================
+set -euo pipefail
+TOKEN_FILE="/root/.rw_node_token"
+PANEL_URL="${PANEL_URL:-}"
+[[ -n "$PANEL_URL" ]] || read -rp "URL панели (panel.example.com): " PANEL_URL
+PANEL_URL="$(printf '%s' "$PANEL_URL" | tr -d '[:space:]')"; PANEL_URL="${PANEL_URL%/}"
+[[ "$PANEL_URL" == http* ]] || PANEL_URL="https://$PANEL_URL"
+API_TOKEN="${API_TOKEN:-}"
+[[ -n "$API_TOKEN" || ! -s "$TOKEN_FILE" ]] || API_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+[[ -n "$API_TOKEN" ]] || { read -rsp "API-токен панели: " API_TOKEN; echo; API_TOKEN="$(printf '%s' "$API_TOKEN" | tr -d '[:space:]')"; }
+
+RW_PANEL_URL="$PANEL_URL" RW_API_TOKEN="$API_TOKEN" RW_DRY="${DRY_RUN:-0}" \
+RW_KEEP_VIS="${KEEP_XHTTP_VISIBLE:-0}" python3 - <<'PYEOF'
+import json, os, sys, urllib.request, urllib.error
+P = os.environ["RW_PANEL_URL"].rstrip("/"); T = os.environ["RW_API_TOKEN"]
+DRY = os.environ["RW_DRY"] == "1"; KEEP_VIS = os.environ["RW_KEEP_VIS"] == "1"
+def api(m, p, b=None):
+    r = urllib.request.Request(P + p, data=json.dumps(b).encode() if b is not None else None, method=m)
+    r.add_header("Authorization", "Bearer " + T); r.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(r, timeout=30) as x: return json.loads(x.read() or b"{}").get("response")
+    except urllib.error.HTTPError as e:
+        if e.code == 401: sys.exit("401: API-токен неверный или истёк (Settings → API Tokens).")
+        return {"__err__": f"HTTP {e.code} {e.read().decode(errors='replace')[:200]}"}
+def done(what, r):
+    bad = isinstance(r, dict) and "__err__" in r
+    print(f"  {'[DRY] ' if DRY else ''}{what}: {r['__err__'] if bad else 'ok'}")
+def write(m, p, b, what):
+    if DRY: print(f"  [DRY] {what}"); return None
+    r = api(m, p, b); done(what, r); return r
+
+tl = api("GET", "/api/subscription-templates")["templates"]
+byname = {t["name"]: t["uuid"] for t in tl if t["templateType"] == "XRAY_JSON"}
+AUTO, SPLIT = byname.get("auto"), byname.get("Split RU")
+if not AUTO: sys.exit("Нет шаблона Xray JSON «auto» — сначала создай его.")
+
+print("Шаблоны:")
+for name in ("auto", "Split RU", "Cascade RU"):
+    u = byname.get(name)
+    if not u: continue
+    j = api("GET", f"/api/subscription-templates/{u}")["templateJson"]
+    j.setdefault("routing", {})["domainStrategy"] = "IPOnDemand"
+    if name == "auto":
+        ob = j.setdefault("observatory", {}); ob["probeInterval"] = "5m"; ob["enableConcurrency"] = False
+        for ih in (j.get("remnawave") or {}).get("injectHosts", []):
+            ih.setdefault("selector", {})["pattern"] = r"^\S+\s+[A-Z]{2}\s*\|\s*Reality XHTTP"
+    write("PATCH", "/api/subscription-templates", {"uuid": u, "templateJson": j},
+          f"«{name}»: IPOnDemand" + (", проверка 5m без всплеска, только Reality XHTTP" if name == "auto" else ""))
+
+print("Хосты:")
+hosts = api("GET", "/api/hosts"); hosts = hosts.get("hosts", hosts) if isinstance(hosts, dict) else hosts
+have_auto = None
+for h in hosts or []:
+    rm = h.get("remark") or ""
+    if h.get("xrayJsonTemplateUuid") == AUTO or "Автовыбор" in rm:
+        have_auto = h; continue
+    if "Reality XHTTP" in rm and not KEEP_VIS:
+        if not h.get("isHidden"):
+            write("PATCH", "/api/hosts", {"uuid": h["uuid"], "isHidden": True}, f"«{rm}» -> скрыт (только в автовыборе)")
+    elif SPLIT and not h.get("xrayJsonTemplateUuid"):
+        write("PATCH", "/api/hosts", {"uuid": h["uuid"], "xrayJsonTemplateUuid": SPLIT}, f"«{rm}» -> шаблон Split RU")
+
+if have_auto:
+    print(f"Хост «{have_auto.get('remark')}» уже есть.")
+else:
+    profs = api("GET", "/api/config-profiles"); profs = profs.get("configProfiles", profs)
+    dp = next((p for p in profs if p["uuid"] == "00000000-0000-0000-0000-000000000000"), None) or profs[0]
+    ib = (api("GET", f"/api/config-profiles/{dp['uuid']}").get("inbounds") or [None])[0]
+    if not ib: sys.exit("В Default-Profile нет инбаунда — не к чему привязать хост «Автовыбор».")
+    write("POST", "/api/hosts", {
+        "remark": "🇪🇺 Автовыбор", "address": "auto.local", "port": 1234, "fingerprint": "firefox",
+        "securityLayer": "DEFAULT", "tags": ["AUTO"], "xrayJsonTemplateUuid": AUTO,
+        # только Xray JSON (Happ и т.п.): остальным форматам этот «хост» не понятен
+        "excludeFromSubscriptionTypes": ["STASH", "SINGBOX", "XRAY_BASE64", "MIHOMO", "CLASH"],
+        "inbound": {"configProfileUuid": dp["uuid"], "configProfileInboundUuid": ib["uuid"]}},
+        "создан хост «🇪🇺 Автовыбор»")
+print("Готово. Клиентам — обновить подписку." if not DRY else "Пробный прогон, ничего не изменено.")
+PYEOF
