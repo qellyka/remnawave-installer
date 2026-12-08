@@ -2019,7 +2019,7 @@ if EXIT_FILE and os.path.exists(EXIT_FILE):
                                 "users": [{"id": ex["uuid"], "encryption": "none"}]}]},
         "streamSettings": {"network": "xhttp", "security": "reality",
             "realitySettings": {"serverName": ex["sni"], "publicKey": ex["publicKey"],
-                                "shortId": ex["shortId"], "fingerprint": "random"},
+                                "shortId": ex["shortId"], "fingerprint": "chrome"},
             "xhttpSettings": {"path": ex["path"], "mode": "auto"},
             **({"finalmask": FRAG_MASK} if FRAG else {})}})
     # RU — напрямую с входа (российский IP), если включено; остальное — в выход.
@@ -2251,21 +2251,23 @@ def mkhost(tag, payload):
         return
     created[tag] = r["response"]["uuid"]; elog(f"      {tag} -> {r['response']['uuid']}")
 
-# fingerprint "random": статичный "chrome" на всех хостах — один и тот же JA4 у всех
-# наших серверов, по нему установку легко опознать. random меняет браузер на каждое соединение.
+# fingerprint "chrome", НЕ random: с Xray 26.9.8 сервер Reality отклоняет ClientHello без
+# ключа X25519MLKEM768 (XTLS/REALITY 8cdf7bf). random на каждое соединение берёт случайный
+# пресет (ios/edge/android/qq/360...), часть из них MLKEM не шлёт — и часть подключений
+# молча отбивается: «работает 1–2 подключения», «то есть, то нет». chrome шлёт MLKEM.
 if ENABLE_GRPC:
     mkhost(T_GRPC, {"remark": remark("Reality gRPC"), "address": NODE_DOMAIN,
         "port": (443 if GRPC_NAME else P_GRPC),
-        "sni": GRPC_NAME or SNI, "path": "grpc", "alpn": "h2", "fingerprint": "random", "securityLayer": "DEFAULT"})
+        "sni": GRPC_NAME or SNI, "path": "grpc", "alpn": "h2", "fingerprint": "chrome", "securityLayer": "DEFAULT"})
 mkhost(T_XHTTP, {"remark": remark("Reality XHTTP"), "address": NODE_DOMAIN,
     "port": (443 if ROUTER else P_XHTTP),
-    "sni": XHTTP_NAME, "path": xhttp_path, "alpn": "h2,http/1.1", "fingerprint": "random", "securityLayer": "DEFAULT"})
+    "sni": XHTTP_NAME, "path": xhttp_path, "alpn": "h2,http/1.1", "fingerprint": "chrome", "securityLayer": "DEFAULT"})
 mkhost(T_HY2, {"remark": remark("Hysteria2"), "address": NODE_DOMAIN, "port": P_HY2,
-    "sni": NODE_DOMAIN, "alpn": "h3", "fingerprint": "random", "securityLayer": "TLS"})
+    "sni": NODE_DOMAIN, "alpn": "h3", "fingerprint": "chrome", "securityLayer": "TLS"})
 if ENABLE_CDN:
     mkhost(T_CDN, {"remark": remark(os.environ.get("RW_CDN_HOST_NAME") or "LTE"), "address": CDN_PUBLIC, "port": 443,
         "sni": CDN_PUBLIC, "host": CDN_PUBLIC, "path": CDN_PATH, "alpn": "h3,h2,http/1.1",
-        "fingerprint": "random", "securityLayer": "TLS",
+        "fingerprint": "chrome", "securityLayer": "TLS",
         "xhttpExtraParams": dict(CDN_XHTTP)})
 # BRIDGE_IN — хост НЕ создаём: клиенты к нему не подключаются (это межнодовый вход).
 
