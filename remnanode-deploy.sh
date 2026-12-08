@@ -841,7 +841,7 @@ if prof:
             bname = "bridge-" + t[len("bridge-in-"):]
             try:
                 u = api("GET", f"/api/users/by-username/{bname[:36]}")
-                api("DELETE", f"/api/users/{u['uuid']}")
+                api("DELETE", f"/api/users/{u.get('uuid') or u.get('id')}")
             except Exception: pass
             sq = api("GET", "/api/internal-squads")
             sq = sq.get("internalSquads", sq) if isinstance(sq, dict) else sq
