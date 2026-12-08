@@ -5,13 +5,13 @@
 #  С Xray 26.9.8 сервер Reality отклоняет ClientHello без ключа X25519MLKEM768
 #  (XTLS/REALITY 8cdf7bf). Хосты и каскадные мосты с fingerprint random/ios/edge/...
 #  поэтому часть подключений теряют. Скрипт через API панели:
-#    • хосты:   fingerprint -> chrome (кроме уже chrome/firefox/safari);
-#    • профили: outbound-ы Reality (мост «to-exit») -> fingerprint chrome;
+#    • хосты:   fingerprint -> firefox (или FP=safari/chrome);
+#    • профили: outbound-ы Reality (мост «to-exit») -> тот же fingerprint;
 #    • профили: убирает minClientVer у Reality-инбаундов — он отсекает клиентов
 #      со старым ядром (Happ на ПК и т.п.), а устаревших и так отсекает MLKEM-проверка.
 #  Запускать на любом сервере (ходит только в API панели):
 #     PANEL_URL=panel.example.com bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/fix-reality-fp.sh)
-#  Переменные: API_TOKEN (иначе /root/.rw_node_token или вопрос), FP=chrome,
+#  Переменные: API_TOKEN (иначе /root/.rw_node_token или вопрос), FP=firefox,
 #              KEEP_MINVER=1 — не трогать minClientVer, DRY_RUN=1 — только показать.
 # =============================================================================
 set -euo pipefail
@@ -24,13 +24,13 @@ API_TOKEN="${API_TOKEN:-}"
 [[ -n "$API_TOKEN" || ! -s "$TOKEN_FILE" ]] || API_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 [[ -n "$API_TOKEN" ]] || { read -rsp "API-токен панели: " API_TOKEN; echo; API_TOKEN="$(printf '%s' "$API_TOKEN" | tr -d '[:space:]')"; }
 
-RW_PANEL_URL="$PANEL_URL" RW_API_TOKEN="$API_TOKEN" RW_FP="${FP:-chrome}" \
+RW_PANEL_URL="$PANEL_URL" RW_API_TOKEN="$API_TOKEN" RW_FP="${FP:-firefox}" \
 RW_KEEP_MINVER="${KEEP_MINVER:-0}" RW_DRY="${DRY_RUN:-0}" python3 - <<'PYEOF'
 import json, os, sys, urllib.request, urllib.error
 PANEL = os.environ["RW_PANEL_URL"].rstrip("/"); TOK = os.environ["RW_API_TOKEN"]
 FP = os.environ["RW_FP"]; DRY = os.environ["RW_DRY"] == "1"
 KEEP_MINVER = os.environ["RW_KEEP_MINVER"] == "1"
-GOOD = {"chrome", "firefox", "safari"}
+GOOD = {FP}  # приводим всё к одному отпечатку
 def api(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(PANEL + path, data=data, method=method)
