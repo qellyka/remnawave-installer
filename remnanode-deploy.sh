@@ -1418,8 +1418,9 @@ wait_cert() {  # ждём сертификаты для домена ноды и
 # Фаервол с policy drop уже стоит (прошлая установка, другой скрипт), а наши правила
 # добавятся только в конце — Let's Encrypt не достучится до :80. Открываем 80/443 заранее;
 # комментарий rw-node-* — rw-node-firewall.sh пересоздаст их при настройке фаервола.
-if command -v nft >/dev/null 2>&1 && nft list chain inet filter input 2>/dev/null | grep -q 'policy drop' \
-   && ! nft list chain inet filter input 2>/dev/null | grep -q 'comment "rw-node"'; then
+# Вывод nft — сначала в переменную: с pipefail «nft | grep -q» ловит SIGPIPE и даёт ложь.
+_fw_in="$(nft list chain inet filter input 2>/dev/null || true)"
+if [[ "$_fw_in" == *"policy drop"* && "$_fw_in" != *'dport 80'* && "$_fw_in" != *'80, 443'* ]]; then
   nft insert rule inet filter input tcp dport { 80, 443 } accept comment "rw-node-acme" 2>/dev/null \
     && log "Фаервол с policy drop: временно открыл 80/443 для выпуска сертификата."
 fi
