@@ -44,6 +44,8 @@ def write(m, p, b, what):
     if DRY: print(f"  [DRY] {what}"); return None
     r = api(m, p, b); done(what, r); return r
 
+BANK = ["domain:tbank-online.com", "domain:skcrtxr.com", "domain:tinkoff.com",
+        "domain:sberbank.com", "domain:alfabank.com", "domain:vtb.com"]
 tl = api("GET", "/api/subscription-templates")["templates"]
 byname = {t["name"]: t["uuid"] for t in tl if t["templateType"] == "XRAY_JSON"}
 AUTO, SPLIT = byname.get("auto"), byname.get("Split RU")
@@ -55,12 +57,17 @@ for name in ("auto", "Split RU", "Cascade RU"):
     if not u: continue
     j = api("GET", f"/api/subscription-templates/{u}")["templateJson"]
     j.setdefault("routing", {})["domainStrategy"] = "IPOnDemand"
+    # банки/антифрод не в .ru — напрямую (иначе банк видит два разных IP и не пускает)
+    for r in j["routing"].get("rules", []):
+        if r.get("outboundTag") == "direct" and any(d in ("domain:ru", "domain:gosuslugi.ru") for d in r.get("domain", [])):
+            r["domain"] += [d for d in BANK if d not in r["domain"]]
+            break
     if name == "auto":
         ob = j.setdefault("observatory", {}); ob["probeInterval"] = "5m"; ob["enableConcurrency"] = False
         for ih in (j.get("remnawave") or {}).get("injectHosts", []):
             ih.setdefault("selector", {})["pattern"] = r"^\S+\s+[A-Z]{2}\s*\|\s*Reality XHTTP"
     write("PATCH", "/api/subscription-templates", {"uuid": u, "templateJson": j},
-          f"«{name}»: IPOnDemand" + (", проверка 5m без всплеска, только Reality XHTTP" if name == "auto" else ""))
+          f"«{name}»: IPOnDemand, банки напрямую" + (", проверка 5m без всплеска, только Reality XHTTP" if name == "auto" else ""))
 
 print("Хосты:")
 hosts = api("GET", "/api/hosts"); hosts = hosts.get("hosts", hosts) if isinstance(hosts, dict) else hosts
