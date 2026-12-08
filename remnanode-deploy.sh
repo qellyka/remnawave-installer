@@ -2063,9 +2063,11 @@ profile_config = {
             "queryStrategy": "UseIPv4"},
     "inbounds": inbounds,
     "outbounds": profile_outbounds,
-    # IPIfNonMatch (резолв каждого домена ради geoip) нужен только входу с geoip:ru;
+    # Резолв каждого домена ради geoip нужен только входу с geoip:ru;
     # на обычной ноде это лишний DNS-запрос на каждое соединение.
-    "routing": {"domainStrategy": "IPIfNonMatch" if os.environ.get("RW_ENTRY_RU_DIRECT") == "true" and EXIT_FILE else "AsIs",
+    # IPOnDemand, не IPIfNonMatch: при IPIfNonMatch финальное правило «всё в выход»
+    # совпадает раньше, чем ядро резолвит имя, и geoip:ru для доменов не срабатывает.
+    "routing": {"domainStrategy": "IPOnDemand" if os.environ.get("RW_ENTRY_RU_DIRECT") == "true" and EXIT_FILE else "AsIs",
                 "rules": profile_rules},
 }
 
@@ -2172,7 +2174,9 @@ created = {}
 CASCADE_TPL_JSON = {
     "dns": {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIP"},
     "routing": {
-        "domainStrategy": "IPIfNonMatch", "domainMatcher": "hybrid",
+        # IPOnDemand: с IPIfNonMatch правило geoip:ru для доменов мёртвое — его
+        # перекрывает финальное «tcp,udp -> proxy», которое совпадает всегда.
+        "domainStrategy": "IPOnDemand", "domainMatcher": "hybrid",
         "rules": [
             {"protocol": ["bittorrent"], "outboundTag": "direct"},
             {"ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
@@ -2360,7 +2364,9 @@ print(json.dumps(out))
 DEPLOYEOF
 
 TAG_SUFFIX="$(echo "$NODE_DOMAIN" | tr -cd 'A-Za-z0-9' | cut -c1-12)-$(openssl rand -hex 3)"
-NODE_ADDRESS="${PUBLIC_IP:-$NODE_DOMAIN}"
+# Адрес ноды в панели — ДОМЕН, не IP: при смене IP (блокировки) достаточно поменять
+# A-запись, панель и каскадные мосты (вход берёт адрес выхода из панели) подхватят сами.
+NODE_ADDRESS="$NODE_DOMAIN"
 
 log "Создаю профиль, ноду и хосты в панели..."
 env RW_RESULT_FILE="$WORK_DIR/result.json" RW_CDN_HOST_NAME="$CDN_HOST_NAME" \
