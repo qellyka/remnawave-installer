@@ -356,7 +356,7 @@ EOF
   ok "Выход готов: UDP $port (${v4:-}${v4:+ }${v6:+[$v6]})."
   echo
   echo "  ${C_B}На входе (российский сервер) выполни:${C_0}"
-  echo "  bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/awg-cascade.sh) entry --link $(cat "$STATE_DIR/link.txt")"
+  echo "  bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/awg-cascade.sh) entry --first-client router --link $(cat "$STATE_DIR/link.txt")"
   echo
   warn "В строке закрытый ключ входа — не публикуй её. Сохранена в $STATE_DIR/link.txt."
 }
@@ -500,8 +500,12 @@ EOF
 }
 cmd_show() {
   local f="$STATE_DIR/clients/${1:-}.conf"; [[ -s "$f" ]] || die "Нет клиента ${1:-}."
-  echo "  Файл: $f — импортируй в Amnezia VPN (≥ 5.0.1.5) или AmneziaWG."
-  command -v qrencode >/dev/null && qrencode -t ansiutf8 < "$f"
+  echo "  Файл: $f — импортируй в роутер, Amnezia VPN (≥ 5.0.1.5) или AmneziaWG."
+  [[ "${NO_QR:-0}" == "1" ]] || { command -v qrencode >/dev/null && qrencode -t ansiutf8 < "$f"; }
+  echo "  ${C_B}Текст конфига (скопируй целиком в роутер):${C_0}"
+  echo "  ----------------------------------------------------------------"
+  cat "$f"
+  echo "  ----------------------------------------------------------------"
 }
 cmd_del() {
   need_root; local name="${1:-}" f="$CONF_DIR/$CLIENTS_IF.conf"
