@@ -40,6 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `exit-ip.sh` | выход со **второго IPv4**: клиенты подключаются к основному адресу, сайты и «проверки IP» видят второй; входящие на второй закрыты (`status`, `revert`) |
 | `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP (`all` — весь трафик через WARP, `selected` — обратно), смена WARP-аккаунта |
 | `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
+| `awg-cascade.sh` | отдельный каскад на **AmneziaWG 3.1** без панели: клиент → вход (РФ) → выход → интернет. `exit` на выходе печатает строку для входа, `entry --link …` на входе, клиенты — `add`/`list`/`show`/`del`; QR для Amnezia VPN |
 | `panel-cleanup.sh` | очистка панели перед переустановкой: удаляет хосты, ноды, профили (кроме Default-Profile) и служебные `bridge-…`; пользователи, сквады и шаблоны остаются; копия удаляемого — в `/root/rw-cleanup-<дата>.json` |
 
 **Порядок обновления (декабрь 2026):** сначала `setup-auto.sh` (один раз, с любого сервера),
