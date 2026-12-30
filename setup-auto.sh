@@ -15,6 +15,7 @@
 #      (с IPIfNonMatch правило geoip:ru для доменов не срабатывало);
 #    • хосты «… | Reality XHTTP» — скрыты (живут только внутри автовыбора),
 #      остальные хосты без шаблона получают «Split RU»;
+#    • хостам привязываются их ноды (у входа каскада — вход и выход);
 #    • создаёт хост «🇪🇺 Автовыбор», если его нет.
 #  Запуск (на любом сервере):
 #     PANEL_URL=panel.example.com bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/setup-auto.sh)
@@ -177,6 +178,39 @@ for p in profs or []:
               f"«{p.get('name')}»: {', '.join(changed)} -> плоский формат / xmux")
 print("Хосты:")
 hosts = api("GET", "/api/hosts"); hosts = hosts.get("hosts", hosts) if isinstance(hosts, dict) else hosts
+# Ноды хостов: нода, на которой стоит профиль хоста; у входа каскада — ещё и выход
+# (его мост узнаём по пути XHTTP: у to-exit входа и bridge-in выхода он один и тот же).
+nodes = api("GET", "/api/nodes"); nodes = nodes.get("nodes", nodes) if isinstance(nodes, dict) else nodes
+pcfg = {}
+def prof_cfg(u):
+    if u not in pcfg:
+        r = api("GET", f"/api/config-profiles/{u}"); pcfg[u] = ((r or {}).get("config") or {}) if isinstance(r, dict) and "__err__" not in r else {}
+    return pcfg[u]
+on_prof = {}
+for n in nodes or []:
+    u = (n.get("configProfile") or {}).get("activeConfigProfileUuid")
+    if u: on_prof.setdefault(u, []).append(n["uuid"])
+bridge_path = {}   # путь моста -> uuid нод выхода
+for u, ns in on_prof.items():
+    for ib in prof_cfg(u).get("inbounds", []):
+        if str(ib.get("tag", "")).startswith("bridge-in-"):
+            pth = ((ib.get("streamSettings") or {}).get("xhttpSettings") or {}).get("path")
+            if pth: bridge_path.setdefault(pth, []).extend(ns)
+def want_nodes(h):
+    pu = (h.get("inbound") or {}).get("configProfileUuid")
+    if not pu or pu not in on_prof: return None
+    want = list(on_prof[pu])
+    for o in prof_cfg(pu).get("outbounds", []):
+        if o.get("tag") == "to-exit":
+            pth = (((o.get("streamSettings") or {}).get("xhttpSettings")) or {}).get("path")
+            want += [x for x in bridge_path.get(pth, []) if x not in want]
+    return want
+names = {n["uuid"]: n.get("name") for n in nodes or []}
+for h in hosts or []:
+    w = want_nodes(h)
+    if w and sorted(w) != sorted(h.get("nodes") or []):
+        write("PATCH", "/api/hosts", {"uuid": h["uuid"], "nodes": w},
+              f"«{h.get('remark')}» -> ноды: {', '.join(names.get(x, x) for x in w)}")
 have_auto = None
 for h in hosts or []:
     rm = h.get("remark") or ""
