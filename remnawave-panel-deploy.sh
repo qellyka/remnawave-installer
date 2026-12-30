@@ -10,6 +10,67 @@
 # helper scripts as heredocs and write themselves to disk at runtime — you
 # never need to upload or manage those .py files separately.
 set -euo pipefail
+# --- Параметры: флаги и файл /root/.rw.env (одинаково во всех скриптах) -------
+#   --panel-url URL --token TOKEN — адрес панели и API-токен;
+#   --ИМЯ значение (или --ИМЯ=значение) — ответ на любой вопрос скрипта: --node-domain de1.example.com
+#     → NODE_DOMAIN; флаг без значения = 1 (--dry-run → DRY_RUN=1);
+#   --config ФАЙЛ — строки ИМЯ=значение (по умолчанию /root/.rw.env, если он есть).
+#   Приоритет: флаг > переменная окружения > файл. Не заданное — скрипт спросит как раньше.
+declare -gA RW_PRESET=()
+rw_params() {
+  local cfg="${RW_CONFIG:-/root/.rw.env}" _k _v _l _i; local -a _a=("$@")
+  RW_POS=()
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    case "${_a[_i]}" in --config=*) cfg="${_a[_i]#*=}" ;; --config) cfg="${_a[_i+1]:-}" ;; esac
+  done
+  # переменные окружения, заданные до запуска (PANEL_URL=... bash script.sh)
+  while IFS= read -r _k; do
+    [[ "$_k" =~ ^[A-Z][A-Z0-9_]*$ && -n "${!_k:-}" ]] || continue
+    case "$_k" in PATH|HOME|USER|SHELL|TERM|PWD|OLDPWD|LANG|LOGNAME|SHLVL|HOSTNAME|MAIL|LC_*|SSH_*|XDG_*|SUDO_*|DEBIAN_FRONTEND) continue ;; esac
+    RW_PRESET[$_k]="${!_k}"
+  done < <(compgen -e)
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    _k="${_a[_i]}"
+    case "$_k" in
+      -h|--help)
+        echo "Параметры: --panel-url URL --token TOKEN --config ФАЙЛ, а также --ИМЯ значение для любого вопроса"
+        echo "(список имён — в README: https://github.com/qellyka/remnawave-installer#параметры)"; exit 0 ;;
+      --config=*) continue ;;
+      --config) _i=$((_i + 1)); continue ;;
+      --*=*) _v="${_k#*=}"; _k="${_k%%=*}" ;;
+      --*) if (( _i + 1 < ${#_a[@]} )) && [[ "${_a[_i+1]}" != --* ]]; then _v="${_a[_i+1]}"; _i=$((_i + 1)); else _v=1; fi ;;
+      *) RW_POS+=("$_k"); continue ;;
+    esac
+    _k="${_k#--}"; _k="${_k//-/_}"; _k="${_k^^}"
+    case "$_k" in PANEL|URL) _k=PANEL_URL ;; TOKEN|API_KEY) _k=API_TOKEN ;; esac
+    [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "Плохое имя параметра: --${_k}" >&2; exit 2; }
+    RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+  done
+  if [[ -n "$cfg" && -r "$cfg" ]]; then
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+      [[ "$_l" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+      _k="${BASH_REMATCH[2]^^}"; _v="${BASH_REMATCH[3]}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"; _v="${_v%"${_v##*[![:space:]]}"}"
+      [[ "$_v" =~ ^\"(.*)\"$ || "$_v" =~ ^\'(.*)\'$ ]] && _v="${BASH_REMATCH[1]}"
+      [[ -n "${RW_PRESET[$_k]:-}" ]] && continue
+      RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+    done < "$cfg"
+  elif [[ "$cfg" != "/root/.rw.env" ]]; then
+    echo "Файл параметров $cfg не читается" >&2; exit 2
+  fi
+}
+# rw_ask ПЕРЕМЕННАЯ [ИМЯ_ПАРАМЕТРА] — подставить заданный параметр вместо вопроса (один раз:
+# если значение не подошло и скрипт спросит снова — спросит у человека).
+rw_ask() {
+  local _rn="$1" _rk="${2:-$1}" _rs
+  [[ -n "${RW_PRESET[$_rk]+x}" ]] || return 1
+  printf -v "$_rn" '%s' "${RW_PRESET[$_rk]}"; unset 'RW_PRESET[$_rk]'
+  _rs="${!_rn}"; [[ "$_rk" =~ TOKEN|PASS|SECRET|KEY ]] && _rs="***"
+  echo "  ↳ $_rk = $_rs (из параметров)"
+  return 0
+}
+rw_params "$@"; set -- "${RW_POS[@]+"${RW_POS[@]}"}"
+# ------------------------------------------------------------------------------
 
 trap 'echo -e "\033[1;31m[ERROR]\033[0m Error at line $LINENO"; exit 1' ERR
 log()  { echo -e "\033[1;32m[INFO]\033[0m $1"; }
@@ -19,7 +80,7 @@ die()  { echo -e "\033[1;31m[ERROR]\033[0m $1"; exit 1; }
 read_domain() {
   local prompt="$1" __resultvar="$2" value
   while true; do
-    read -rp "$prompt" value
+    { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "$prompt" value; }
     value=$(printf '%s' "$value" | tr -cd 'a-zA-Z0-9.-')
     if [[ "$value" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
       printf -v "$__resultvar" '%s' "$value"
@@ -36,7 +97,7 @@ read_domain() {
 # urllib rejects a bare hostname outright with a confusing traceback.
 read_panel_url() {
   local prompt="$1" __resultvar="$2" value
-  read -rp "$prompt" value
+  { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "$prompt" value; }
   if [[ ! "$value" =~ ^https?:// ]]; then
     value="https://$value"
   fi
@@ -75,7 +136,7 @@ echo "  1) Установить панель (полная установка)"
 echo "  2) Только создать Config Profile с 4 базовыми инбаундами"
 echo "     (панель уже установлена — своя или через этот же скрипт ранее)"
 echo ""
-read -rp "Введите номер [1-2]: " TOP_CHOICE
+{ rw_ask TOP_CHOICE || read -rp "Введите номер [1-2]: " TOP_CHOICE; }
 case "$TOP_CHOICE" in
   1) TOP_MODE="install" ;;
   2) TOP_MODE="seed_only" ;;
@@ -537,7 +598,7 @@ install_panel() {
   echo ""
   read_domain "Домен для панели администратора (например panel.example.com): " PANEL_DOMAIN
   read_domain "Домен для страницы подписки (например sub.example.com): " SUB_DOMAIN
-  read -rp "Порт SSH, который нельзя закрывать [22]: " SSH_PORT
+  { rw_ask SSH_PORT || read -rp "Порт SSH, который нельзя закрывать [22]: " SSH_PORT; }
   SSH_PORT=${SSH_PORT:-22}
   [[ -n "$PANEL_DOMAIN" && -n "$SUB_DOMAIN" ]] || die "Оба домена обязательны"
   echo ""
@@ -666,11 +727,11 @@ EOF
   echo "Создать первого администратора автоматически, прямо сейчас?"
   echo "  1) Да (работает только для только что установленной, ещё пустой панели)"
   echo "  2) Нет — сделаю сам в UI позже (страницу подписки придётся донастроить вручную)"
-  read -rp "Введите номер [1-2]: " BOOTSTRAP_CHOICE
+  { rw_ask BOOTSTRAP_CHOICE || read -rp "Введите номер [1-2]: " BOOTSTRAP_CHOICE; }
   BOOTSTRAP_OK=false
   ADMIN_CREATED=false
   if [[ "$BOOTSTRAP_CHOICE" == "1" ]]; then
-    read -rp "Логин администратора: " RW_ADMIN_USERNAME
+    { rw_ask RW_ADMIN_USERNAME || read -rp "Логин администратора: " RW_ADMIN_USERNAME; }
     RW_ADMIN_PASSWORD=$(openssl rand -base64 18)
     apt install -y -qq python3
     write_bootstrap_script
@@ -696,7 +757,7 @@ EOF
       echo "подписки подходит — не обязательно давать полные права)."
       echo "Вставь готовый токен сюда."
       echo "(Enter без значения — пропустить, донастроишь подписку вручную позже)"
-      read -rp "API-токен: " API_TOKEN_VALUE
+      { rw_ask API_TOKEN_VALUE || read -rp "API-токен: " API_TOKEN_VALUE; }
       if [[ -n "$API_TOKEN_VALUE" ]]; then
         HTTP_CODE=$(curl -fsS -o /dev/null -w "%{http_code}" \
           -H "Authorization: Bearer $API_TOKEN_VALUE" "https://$PANEL_DOMAIN/api/hosts" || true)
@@ -729,12 +790,12 @@ EOF
   echo "а не создавать инбаунды с нуля отдельно для каждой ноды."
   echo "  1) Да (нужен API-токен — тот же, что и для страницы подписки)"
   echo "  2) Нет — создам позже, при установке ноды"
-  read -rp "Введите номер [1-2]: " SEED_CHOICE
+  { rw_ask SEED_CHOICE || read -rp "Введите номер [1-2]: " SEED_CHOICE; }
   if [[ "$SEED_CHOICE" == "1" ]]; then
     SEED_TOKEN="${API_TOKEN_VALUE:-}"
     if [[ -z "$SEED_TOKEN" ]]; then
       echo "Автобутстрап не дал токен — вставь его сам (Settings -> API Tokens в панели):"
-      read -rp "API-токен: " SEED_TOKEN
+      { rw_ask SEED_TOKEN || read -rp "API-токен: " SEED_TOKEN; }
     fi
     if [[ -n "$SEED_TOKEN" ]]; then
       seed_base_profile "https://$PANEL_DOMAIN" "$SEED_TOKEN"
@@ -816,7 +877,7 @@ EOF
 
 if [[ "$TOP_MODE" == "seed_only" ]]; then
   read_panel_url "URL панели (например panel.example.com или https://panel.example.com): " SEED_PANEL_URL
-  read -rp "API-токен: " SEED_ONLY_TOKEN
+  { rw_ask SEED_ONLY_TOKEN || read -rp "API-токен: " SEED_ONLY_TOKEN; }
   [[ -n "$SEED_ONLY_TOKEN" ]] || die "Токен обязателен"
   apt-get update -qq >/dev/null 2>&1 || true
   apt-get install -y -qq curl openssl jq nftables python3 >/dev/null 2>&1

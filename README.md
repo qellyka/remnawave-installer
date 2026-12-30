@@ -29,7 +29,7 @@ self-steal Reality XHTTP за SNI-роутером на 443, Hysteria2+salamande
 bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/remnanode-deploy.sh)
 ```
 
-Утилиты (запускаются на любом сервере с токеном в `/root/.rw_node_token`, ходят в API панели):
+Утилиты (запускаются на любом сервере, ходят в API панели; адрес и токен — флагами, из `/root/.rw.env` или `/root/.rw_node_token`, см. «Параметры»):
 
 | Скрипт | Что делает |
 |---|---|
@@ -39,9 +39,76 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `node-diag.sh` | прогон сайтов через Xray с конфигом ноды — нода или клиент |
 | `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP, смена WARP-аккаунта |
 | `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
+| `panel-cleanup.sh` | очистка панели перед переустановкой: удаляет хосты, ноды, профили (кроме Default-Profile) и служебные `bridge-…`; пользователи, сквады и шаблоны остаются; копия удаляемого — в `/root/rw-cleanup-<дата>.json` |
 
 **Порядок обновления (декабрь 2026):** сначала `setup-auto.sh` (один раз, с любого сервера),
 потом `node-update.sh` на каждом сервере — начиная с выходов, затем входы.
+
+## Параметры
+
+Любой скрипт принимает ответы заранее — тогда он не задаёт эти вопросы:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/setup-auto.sh) \
+     --panel-url mgmt.example.com --token ТОКЕН
+```
+
+- `--ИМЯ значение` или `--ИМЯ=значение`; дефисы и регистр не важны: `--node-domain` = `NODE_DOMAIN`;
+  флаг без значения = `1` (`--dry-run`); `--panel` = `--panel-url`, `--token` = `API_TOKEN`.
+- Файл `/root/.rw.env` (или `--config ФАЙЛ`) — строки `ИМЯ=значение`, читается всеми скриптами.
+  Удобно положить туда адрес панели и токен один раз:
+  ```bash
+  install -m 600 /dev/null /root/.rw.env
+  printf 'PANEL_URL=mgmt.example.com\nAPI_TOKEN=ТОКЕН\n' > /root/.rw.env
+  ```
+  Токен в файле надёжнее, чем во флаге: флаги видны в `ps` и истории shell.
+- Приоритет: флаг > переменная окружения > файл. Чего нет — скрипт спросит как раньше.
+  Если заданное значение не подошло, скрипт переспросит уже у человека.
+
+Общие для утилит: `PANEL_URL`, `API_TOKEN`, `DRY_RUN`.
+
+<details><summary><code>remnanode-deploy.sh</code> — имена вопросов</summary>
+
+| Параметр | Вопрос |
+|---|---|
+| `PANEL_URL`, `API_TOKEN` | панель и токен (с токеном вопросы про вход пропускаются) |
+| `ROLE_ANS` | роль: `1` обычная/выход, `2` вход каскада |
+| `NODE_NAME`, `NODE_DOMAIN` | имя ноды в панели, домен ноды |
+| `BRIDGE_ANS` | мост BRIDGE_IN на выходе: `y`/`n` |
+| `CDN_PUBLIC_DOMAIN`, `CDN_HOST_NAME` | Yandex CDN (пусто — без CDN), имя CDN-хоста |
+| `WARP_ANS`, `WARP_DOMAINS`, `WARP_LICENSE`, `WARP_RETRY` | WARP `0/1/2`, свой список, ключ WARP+, что делать при чужой стране |
+| `SS_ANS` | маскировка Reality: `1` self-steal, `2` SNI-донор |
+| `GRPC`, `SALAMANDER`, `FRAGMENT`, `SNI_ROUTER`, `SUBDOMAINS` | `1`/`2` на соответствующие вопросы |
+| `PANEL_IP` | IP панели для порта ноды (`any` — открыть всем) |
+| `REINSTALL` | нода с таким именем уже есть — удалить и поставить заново: `y`/`n` |
+| `SQ_CHOICE`, `NEW_SQUAD_NAME` | сквады: `a`/`n`/`s`/номера, имя нового |
+| `HOST_PREFIX`, `COUNTRY_CODE` | префикс имён хостов, код страны |
+| `EXIT_NUM`, `EXIT_CC` | вход: номер выходной ноды, код страны выхода |
+| `RU_SITES` | вход: российские сайты `1` на устройстве, `2` с входа, `3` через выход |
+| `GOV_DIRECT` | вход: госсайты напрямую с устройства `1`/`2` |
+| `BRIDGE_CHANNEL`, `EXIT_IPV6` | канал вход→выход `1` IPv4 / `2` IPv6, IPv6-адрес выхода |
+| `FIREWALL`, `SSH_RESTRICT` | фаервол `y`/`n`, ограничить SSH `y`/`n` |
+
+Пример — вход каскада без вопросов про основное:
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/remnanode-deploy.sh) \
+     --role-ans 2 --node-name RU-03 --node-domain ru3.example.com --ru-sites 1 --bridge-channel 1
+```
+</details>
+
+<details><summary>Остальные скрипты</summary>
+
+| Скрипт | Параметры |
+|---|---|
+| `setup-auto.sh` | `KEEP_XHTTP_VISIBLE`, `PROBE_URL` |
+| `panel-cleanup.sh` | `YES` (без подтверждения), `KEEP_DEFAULT_PROFILE=0`, `KEEP_BRIDGE=1` |
+| `node-update.sh` | `REBOOT` (`1`/`0`), `SKIP_APT`, `SKIP_VNEXT_CHECK`, `NODE_DIR` |
+| `node-firewall.sh` | `NODE_PORT`, `PANEL_IP`, `BRIDGE`, `BRIDGE_PEERS`, `SSH_RESTRICT`, `APPLY` |
+| `warp-rotate.sh` | `PROFILE_NUM`, `TAKE_BEST`, `TRIES`, `WANT_LOC` |
+| `fix-reality-fp.sh` | `KEEP_MINVER` |
+| `direct-ipv4.sh`, `warp-domains.sh` | команда — первым аргументом, как раньше: `warp-domains.sh add example.com --token …` |
+
+</details>
 
 ## Repository layout
 

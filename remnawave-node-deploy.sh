@@ -9,6 +9,67 @@
 # helper scripts as heredocs and write themselves to disk at runtime — you
 # never need to upload or manage those .py files separately.
 set -euo pipefail
+# --- Параметры: флаги и файл /root/.rw.env (одинаково во всех скриптах) -------
+#   --panel-url URL --token TOKEN — адрес панели и API-токен;
+#   --ИМЯ значение (или --ИМЯ=значение) — ответ на любой вопрос скрипта: --node-domain de1.example.com
+#     → NODE_DOMAIN; флаг без значения = 1 (--dry-run → DRY_RUN=1);
+#   --config ФАЙЛ — строки ИМЯ=значение (по умолчанию /root/.rw.env, если он есть).
+#   Приоритет: флаг > переменная окружения > файл. Не заданное — скрипт спросит как раньше.
+declare -gA RW_PRESET=()
+rw_params() {
+  local cfg="${RW_CONFIG:-/root/.rw.env}" _k _v _l _i; local -a _a=("$@")
+  RW_POS=()
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    case "${_a[_i]}" in --config=*) cfg="${_a[_i]#*=}" ;; --config) cfg="${_a[_i+1]:-}" ;; esac
+  done
+  # переменные окружения, заданные до запуска (PANEL_URL=... bash script.sh)
+  while IFS= read -r _k; do
+    [[ "$_k" =~ ^[A-Z][A-Z0-9_]*$ && -n "${!_k:-}" ]] || continue
+    case "$_k" in PATH|HOME|USER|SHELL|TERM|PWD|OLDPWD|LANG|LOGNAME|SHLVL|HOSTNAME|MAIL|LC_*|SSH_*|XDG_*|SUDO_*|DEBIAN_FRONTEND) continue ;; esac
+    RW_PRESET[$_k]="${!_k}"
+  done < <(compgen -e)
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    _k="${_a[_i]}"
+    case "$_k" in
+      -h|--help)
+        echo "Параметры: --panel-url URL --token TOKEN --config ФАЙЛ, а также --ИМЯ значение для любого вопроса"
+        echo "(список имён — в README: https://github.com/qellyka/remnawave-installer#параметры)"; exit 0 ;;
+      --config=*) continue ;;
+      --config) _i=$((_i + 1)); continue ;;
+      --*=*) _v="${_k#*=}"; _k="${_k%%=*}" ;;
+      --*) if (( _i + 1 < ${#_a[@]} )) && [[ "${_a[_i+1]}" != --* ]]; then _v="${_a[_i+1]}"; _i=$((_i + 1)); else _v=1; fi ;;
+      *) RW_POS+=("$_k"); continue ;;
+    esac
+    _k="${_k#--}"; _k="${_k//-/_}"; _k="${_k^^}"
+    case "$_k" in PANEL|URL) _k=PANEL_URL ;; TOKEN|API_KEY) _k=API_TOKEN ;; esac
+    [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "Плохое имя параметра: --${_k}" >&2; exit 2; }
+    RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+  done
+  if [[ -n "$cfg" && -r "$cfg" ]]; then
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+      [[ "$_l" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+      _k="${BASH_REMATCH[2]^^}"; _v="${BASH_REMATCH[3]}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"; _v="${_v%"${_v##*[![:space:]]}"}"
+      [[ "$_v" =~ ^\"(.*)\"$ || "$_v" =~ ^\'(.*)\'$ ]] && _v="${BASH_REMATCH[1]}"
+      [[ -n "${RW_PRESET[$_k]:-}" ]] && continue
+      RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+    done < "$cfg"
+  elif [[ "$cfg" != "/root/.rw.env" ]]; then
+    echo "Файл параметров $cfg не читается" >&2; exit 2
+  fi
+}
+# rw_ask ПЕРЕМЕННАЯ [ИМЯ_ПАРАМЕТРА] — подставить заданный параметр вместо вопроса (один раз:
+# если значение не подошло и скрипт спросит снова — спросит у человека).
+rw_ask() {
+  local _rn="$1" _rk="${2:-$1}" _rs
+  [[ -n "${RW_PRESET[$_rk]+x}" ]] || return 1
+  printf -v "$_rn" '%s' "${RW_PRESET[$_rk]}"; unset 'RW_PRESET[$_rk]'
+  _rs="${!_rn}"; [[ "$_rk" =~ TOKEN|PASS|SECRET|KEY ]] && _rs="***"
+  echo "  ↳ $_rk = $_rs (из параметров)"
+  return 0
+}
+rw_params "$@"; set -- "${RW_POS[@]+"${RW_POS[@]}"}"
+# ------------------------------------------------------------------------------
 
 trap 'echo -e "\033[1;31m[ERROR]\033[0m Error at line $LINENO"; exit 1' ERR
 log()  { echo -e "\033[1;32m[INFO]\033[0m $1"; }
@@ -18,7 +79,7 @@ die()  { echo -e "\033[1;31m[ERROR]\033[0m $1"; exit 1; }
 read_domain() {
   local prompt="$1" __resultvar="$2" value
   while true; do
-    read -rp "$prompt" value
+    { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "$prompt" value; }
     value=$(printf '%s' "$value" | tr -cd 'a-zA-Z0-9.-')
     if [[ "$value" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
       printf -v "$__resultvar" '%s' "$value"
@@ -35,7 +96,7 @@ read_domain() {
 # urllib rejects a bare hostname outright with a confusing traceback.
 read_panel_url() {
   local prompt="$1" __resultvar="$2" value
-  read -rp "$prompt" value
+  { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "$prompt" value; }
   if [[ ! "$value" =~ ^https?:// ]]; then
     value="https://$value"
   fi
@@ -78,7 +139,7 @@ echo ""
 echo "  1) Новую ноду — с нуля, ставим агента на новый сервер"
 echo "  2) Наши инбаунды на уже существующую ноду (агент уже подключён к панели)"
 echo ""
-read -rp "Введите номер [1-2]: " MODE_CHOICE
+{ rw_ask MODE_CHOICE || read -rp "Введите номер [1-2]: " MODE_CHOICE; }
 case "$MODE_CHOICE" in
   1) EXISTING_NODE=false ;;
   2) EXISTING_NODE=true ;;
@@ -284,7 +345,7 @@ try_fetch_inbound_templates() {
   fi
   echo "Доступные шаблоны:"
   echo "$index" | jq -r '.[] | "  - " + .name' 2>/dev/null || echo "$index"
-  read -rp "Введи имя шаблона для скачивания (Enter — пропустить): " TEMPLATE_NAME
+  { rw_ask TEMPLATE_NAME || read -rp "Введи имя шаблона для скачивания (Enter — пропустить): " TEMPLATE_NAME; }
   [[ -z "$TEMPLATE_NAME" ]] && return 0
   if curl -fsSL "$INBOUNDS_REPO_URL/$TEMPLATE_NAME.json" -o "/tmp/inbound-$TEMPLATE_NAME.json"; then
     log "Шаблон сохранён: /tmp/inbound-$TEMPLATE_NAME.json (вставь его содержимое в UI панели при создании инбаунда)"
@@ -816,8 +877,8 @@ PYEOF
 install_node_from_existing_profile() {
   if [[ "${EXISTING_NODE:-false}" != true ]]; then
     read_panel_url "URL панели (например panel.example.com или https://panel.example.com): " RW_PANEL_URL
-    read -rp "API-токен: " RW_API_TOKEN
-    read -rp "Публичный IP/адрес ЭТОЙ ноды (то, что панель будет использовать для подключения): " RW_NODE_ADDRESS
+    { rw_ask RW_API_TOKEN || read -rp "API-токен: " RW_API_TOKEN; }
+    { rw_ask RW_NODE_ADDRESS || read -rp "Публичный IP/адрес ЭТОЙ ноды (то, что панель будет использовать для подключения): " RW_NODE_ADDRESS; }
     [[ -n "$RW_PANEL_URL" && -n "$RW_API_TOKEN" && -n "$RW_NODE_ADDRESS" ]] || die "Все три поля обязательны"
     echo ""
   fi
@@ -839,7 +900,7 @@ install_node_from_existing_profile() {
   echo "Доступные профили:"
   echo "$PROFILES_LIST" | awk -F'|' '$1=="PROFILE"{printf "  %s) %s\n", $2, $4}'
   echo ""
-  read -rp "Выбери номер профиля: " PROFILE_PICK
+  { rw_ask PROFILE_PICK || read -rp "Выбери номер профиля: " PROFILE_PICK; }
   PICKED_PROFILE=$(echo "$PROFILES_LIST" | awk -F'|' -v n="$PROFILE_PICK" '$1=="PROFILE" && $2==n')
   [[ -n "$PICKED_PROFILE" ]] || die "Некорректный выбор"
   RW_PROFILE_UUID=$(echo "$PICKED_PROFILE" | cut -d'|' -f3)
@@ -850,7 +911,7 @@ install_node_from_existing_profile() {
   echo "переиспользовать так же просто, у каждого свой домен):"
   echo "$PROFILES_LIST" | awk -F'|' -v pn="$PROFILE_PICK" '$1=="INBOUND" && $2==pn{printf "  %s) %s  (%s/%s, порт %s)\n", $3, $5, $6, $7, $8}'
   echo ""
-  read -rp "Какие инбаунды активировать на этой ноде? Номера через пробел: " INBOUND_PICKS
+  { rw_ask INBOUND_PICKS || read -rp "Какие инбаунды активировать на этой ноде? Номера через пробел: " INBOUND_PICKS; }
   [[ -n "$INBOUND_PICKS" ]] || die "Нужно выбрать хотя бы один инбаунд"
 
   RW_INBOUND_UUIDS=""
@@ -881,7 +942,7 @@ install_node_from_existing_profile() {
     echo ""
     log "Запись ноды создана в панели. Теперь нужен её SECRET_KEY."
     echo "Зайди в панель -> Ноды -> найди только что созданную ноду -> Важная информация -> скопируй ключ."
-    read -rp "Вставь SECRET_KEY сюда: " SECRET_KEY
+    { rw_ask SECRET_KEY || read -rp "Вставь SECRET_KEY сюда: " SECRET_KEY; }
     [[ -n "$SECRET_KEY" ]] || die "SECRET_KEY обязателен для запуска контейнера ноды"
 
     mkdir -p /opt/remnanode
@@ -940,7 +1001,7 @@ install_node() {
     echo "Если токен уже есть — просто вставь его."
     echo ""
     read_panel_url "URL панели (например panel.example.com или https://panel.example.com): " RW_PANEL_URL
-    read -rp "API-токен: " RW_API_TOKEN
+    { rw_ask RW_API_TOKEN || read -rp "API-токен: " RW_API_TOKEN; }
     [[ -n "$RW_PANEL_URL" && -n "$RW_API_TOKEN" ]] || die "URL панели и API-токен обязательны"
     echo ""
 
@@ -956,7 +1017,7 @@ install_node() {
     echo "Доступные ноды:"
     echo "$NODES_LIST" | awk -F'|' '{printf "  %s) %s  [%s]  %s\n", $1, $3, $5, $4}'
     echo ""
-    read -rp "Выбери номер ноды: " NODE_PICK
+    { rw_ask NODE_PICK || read -rp "Выбери номер ноды: " NODE_PICK; }
     PICKED_LINE=$(echo "$NODES_LIST" | awk -F'|' -v n="$NODE_PICK" '$1==n')
     [[ -n "$PICKED_LINE" ]] || die "Некорректный выбор"
     RW_EXISTING_NODE_UUID=$(echo "$PICKED_LINE" | cut -d'|' -f2)
@@ -968,7 +1029,7 @@ install_node() {
     echo "  2) Настроить связку с CDN (TLS+XHTTP через CDN, обход белых списков)"
     echo "  3) Всё сразу — варианты 1 и 2 вместе"
     echo "  4) Использовать уже готовый Config Profile с панели (переиспользовать ключи)"
-    read -rp "Введите номер [1-4]: " NODE_SETUP_CHOICE
+    { rw_ask NODE_SETUP_CHOICE || read -rp "Введите номер [1-4]: " NODE_SETUP_CHOICE; }
     [[ "$NODE_SETUP_CHOICE" =~ ^[1-4]$ ]] || die "Некорректный выбор"
     USE_EXISTING_PROFILE=false
     [[ "$NODE_SETUP_CHOICE" == "4" ]] && USE_EXISTING_PROFILE=true
@@ -986,7 +1047,7 @@ install_node() {
     echo "  3) Настроить связку с CDN (TLS+XHTTP через CDN, обход белых списков)"
     echo "  4) Всё сразу — варианты 2 и 3 вместе"
     echo "  5) Использовать уже готовый Config Profile с панели (переиспользовать ключи)"
-    read -rp "Введите номер [1-5]: " NODE_SETUP_CHOICE
+    { rw_ask NODE_SETUP_CHOICE || read -rp "Введите номер [1-5]: " NODE_SETUP_CHOICE; }
     [[ "$NODE_SETUP_CHOICE" =~ ^[1-5]$ ]] || die "Некорректный выбор"
     USE_EXISTING_PROFILE=false
     [[ "$NODE_SETUP_CHOICE" == "5" ]] && USE_EXISTING_PROFILE=true
@@ -994,16 +1055,16 @@ install_node() {
   fi
 
   if [[ "${EXISTING_NODE:-false}" != true ]]; then
-    read -rp "IP панели, для ограничения доступа к ноде (Enter — пропустить, менее безопасно): " PANEL_IP
-    read -rp "NODE_PORT [3000]: " NODE_PORT; NODE_PORT=${NODE_PORT:-3000}
-    read -rp "XTLS_API_PORT [61000]: " XTLS_API_PORT; XTLS_API_PORT=${XTLS_API_PORT:-61000}
-    read -rp "Порт SSH, который нельзя закрывать [22]: " SSH_PORT; SSH_PORT=${SSH_PORT:-22}
+    { rw_ask PANEL_IP || read -rp "IP панели, для ограничения доступа к ноде (Enter — пропустить, менее безопасно): " PANEL_IP; }
+    { rw_ask NODE_PORT || read -rp "NODE_PORT [3000]: " NODE_PORT; }; NODE_PORT=${NODE_PORT:-3000}
+    { rw_ask XTLS_API_PORT || read -rp "XTLS_API_PORT [61000]: " XTLS_API_PORT; }; XTLS_API_PORT=${XTLS_API_PORT:-61000}
+    { rw_ask SSH_PORT || read -rp "Порт SSH, который нельзя закрывать [22]: " SSH_PORT; }; SSH_PORT=${SSH_PORT:-22}
     echo ""
 
     echo "Блокировать входящий ICMP (ping) на этой ноде?"
     echo "  1) Да (рекомендуется — обычные клиентские IP не отвечают на пинг)"
     echo "  2) Нет"
-    read -rp "Введите номер [1-2]: " ICMP_CHOICE
+    { rw_ask ICMP_CHOICE || read -rp "Введите номер [1-2]: " ICMP_CHOICE; }
     BLOCK_ICMP=false; [[ "$ICMP_CHOICE" == "1" ]] && BLOCK_ICMP=true
     echo ""
   fi
@@ -1030,7 +1091,7 @@ install_node() {
   [[ "$NODE_SETUP_CHOICE" != "1" ]] && { AUTO_PROVISION=true; SECRET_SOURCE="2"; }
 
   if [[ "$SECRET_SOURCE" == "1" && "${EXISTING_NODE:-false}" != true ]]; then
-    read -rp "SECRET_KEY из панели (Ноды -> эта нода -> Важная информация): " SECRET_KEY
+    { rw_ask SECRET_KEY || read -rp "SECRET_KEY из панели (Ноды -> эта нода -> Важная информация): " SECRET_KEY; }
     [[ -n "$SECRET_KEY" ]] || die "SECRET_KEY обязателен"
   fi
 
@@ -1080,8 +1141,8 @@ install_node() {
     echo "  Settings -> API Tokens -> Create, скопируй значение, потом вернись сюда."
     echo ""
     read_panel_url "URL панели (например panel.example.com или https://panel.example.com): " RW_PANEL_URL
-    read -rp "API-токен: " RW_API_TOKEN
-    read -rp "Публичный IP/адрес ЭТОЙ ноды (то, что панель будет использовать для подключения): " RW_NODE_ADDRESS
+    { rw_ask RW_API_TOKEN || read -rp "API-токен: " RW_API_TOKEN; }
+    { rw_ask RW_NODE_ADDRESS || read -rp "Публичный IP/адрес ЭТОЙ ноды (то, что панель будет использовать для подключения): " RW_NODE_ADDRESS; }
     [[ -n "$RW_PANEL_URL" && -n "$RW_API_TOKEN" && -n "$RW_NODE_ADDRESS" ]] || die "Все три поля обязательны для автопровижининга"
   fi
 
@@ -1090,7 +1151,7 @@ install_node() {
     echo "Установить готовые шаблоны инбаундов из репозитория?"
     echo "  1) Да"
     echo "  2) Нет"
-    read -rp "Введите номер [1-2]: " INBOUNDS_CHOICE
+    { rw_ask INBOUNDS_CHOICE || read -rp "Введите номер [1-2]: " INBOUNDS_CHOICE; }
   fi
   echo ""
 
@@ -1161,7 +1222,7 @@ install_node() {
       echo ""
       log "Запись ноды создана в панели. Теперь нужен её SECRET_KEY."
       echo "Зайди в панель -> Ноды -> найди только что созданную ноду -> Важная информация -> скопируй ключ."
-      read -rp "Вставь SECRET_KEY сюда: " SECRET_KEY
+      { rw_ask SECRET_KEY || read -rp "Вставь SECRET_KEY сюда: " SECRET_KEY; }
       [[ -n "$SECRET_KEY" ]] || die "SECRET_KEY обязателен для запуска контейнера ноды"
     fi
   fi
