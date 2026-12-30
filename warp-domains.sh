@@ -6,6 +6,8 @@
 #     bash warp-domains.sh gemini          — добавить полный набор доменов Gemini/Google AI
 #     bash warp-domains.sh add a.com,b.com — добавить свои
 #     bash warp-domains.sh del a.com,b.com — убрать
+#     bash warp-domains.sh all             — ВЕСЬ трафик через WARP (сайты не видят адрес подключения)
+#     bash warp-domains.sh selected        — обратно: через WARP только домены из списка
 #  Переменные: PANEL_URL, API_TOKEN (токен берётся из /root/.rw_node_token, если есть)
 # =============================================================================
 set -euo pipefail
@@ -73,7 +75,7 @@ rw_params "$@"; set -- "${RW_POS[@]+"${RW_POS[@]}"}"
 TOKEN_FILE="/root/.rw_node_token"
 GEMINI="gemini.google.com,gemini.google,bard.google.com,aistudio.google.com,makersuite.google.com,ai.google.dev,generativelanguage.googleapis.com,notebooklm.google.com,notebooklm.google,labs.google,deepmind.google,clients6.google.com,jnn-pa.googleapis.com,accounts.google.com,gstatic.com,googleusercontent.com,apis.google.com,ogs.google.com,play.google.com"
 CMD="${1:-list}"; ARG="${2:-}"
-case "$CMD" in gemini) CMD=add; ARG="$GEMINI" ;; list) ;; add|del) [[ -n "$ARG" ]] || { echo "Нужен список доменов через запятую"; exit 1; } ;; *) echo "Команды: list | gemini | add d1,d2 | del d1,d2"; exit 1 ;; esac
+case "$CMD" in gemini) CMD=add; ARG="$GEMINI" ;; list|all|selected) ;; add|del) [[ -n "$ARG" ]] || { echo "Нужен список доменов через запятую"; exit 1; } ;; *) echo "Команды: list | gemini | add d1,d2 | del d1,d2 | all | selected"; exit 1 ;; esac
 PANEL_URL="${PANEL_URL:-}"
 [[ -n "$PANEL_URL" ]] || { rw_ask PANEL_URL || read -rp "URL панели (panel.example.com): " PANEL_URL; }
 PANEL_URL="$(printf '%s' "$PANEL_URL" | tr -d '[:space:]')"; PANEL_URL="${PANEL_URL%/}"
@@ -102,6 +104,22 @@ if len(found) > 1:
     for i, (p, _) in enumerate(found, 1): print(f"  {i}) {p.get('name')}  {p['uuid']}")
     n = int(input("Номер профиля: ") or 1); found = [found[n - 1]]
 p, cfg = found[0]
+rules = cfg.setdefault("routing", {}).setdefault("rules", [])
+is_all = lambda r: r.get("outboundTag") == "warp" and not r.get("domain") and r.get("network")
+cmd0 = os.environ["RW_CMD"]
+if cmd0 in ("all", "selected"):
+    has = any(is_all(r) for r in rules)
+    if cmd0 == "all" and not has:
+        rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "warp"})
+    elif cmd0 == "selected" and has:
+        cfg["routing"]["rules"] = [r for r in rules if not is_all(r)]
+    else:
+        print(f"Профиль {p.get('name')}: уже {'весь трафик' if has else 'только выбранные домены'} через WARP."); sys.exit(0)
+    api("PATCH", "/api/config-profiles", {"uuid": p["uuid"], "config": cfg})
+    print(f"Готово: профиль {p.get('name')} — " + ("весь трафик клиентов через WARP." if cmd0 == "all" else "через WARP только домены из списка."))
+    sys.exit(0)
+if any(is_all(r) for r in rules) and cmd0 == "list":
+    print(f"Профиль {p.get('name')}: через WARP идёт ВЕСЬ трафик (вернуть выборочно: selected).")
 rule = next((r for r in cfg.get("routing", {}).get("rules", []) if r.get("outboundTag") == "warp" and r.get("domain")), None)
 if rule is None:
     sys.exit("Правила «домены → warp» нет: WARP, видимо, в режиме «весь трафик» (тогда через него и так идёт всё).")
