@@ -37,12 +37,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `setup-auto.sh` | «Автовыбор» (проверка скачиванием 64 КБ), Split RU на хостах, xmux, перевод мостов из `vnext` в плоский формат; банки, Ozon, WB, Авито, VK, Яндекс, mos.ru и nalog.gov.ru напрямую с устройства (они считают IP хостинга VPN-ом) |
 | `fix-reality-fp.sh` | отпечаток TLS на хостах/мостах (Reality на Xray ≥ 26.9.8 требует X25519MLKEM768) |
 | `node-diag.sh` | прогон сайтов через Xray с конфигом ноды — нода или клиент |
-| `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP, смена WARP-аккаунта |
+| `exit-ip.sh` | выход со **второго IPv4**: клиенты подключаются к основному адресу, сайты и «проверки IP» видят второй; входящие на второй закрыты (`status`, `revert`) |
+| `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP (`all` — весь трафик через WARP, `selected` — обратно), смена WARP-аккаунта |
 | `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
 | `panel-cleanup.sh` | очистка панели перед переустановкой: удаляет хосты, ноды, профили (кроме Default-Profile) и служебные `bridge-…`; пользователи, сквады и шаблоны остаются; копия удаляемого — в `/root/rw-cleanup-<дата>.json` |
 
 **Порядок обновления (декабрь 2026):** сначала `setup-auto.sh` (один раз, с любого сервера),
 потом `node-update.sh` на каждом сервере — начиная с выходов, затем входы.
+
+## Почему адрес подключения и адрес выхода должны различаться
+
+Серверы чаще всего банят не за протокол, а за адрес: российские приложения на телефоне
+спрашивают «проверку IP», видят зарубежный адрес и сдают его. Если клиент подключается к
+тому же адресу, с которого уходит в интернет, сервер живёт дни. Поэтому:
+
+- **вход каскада** — подключение к российскому серверу, выход с адреса выхода (уже так);
+- **выход с прямыми хостами** — второй IPv4 (`exit-ip.sh`, вопрос «Выход в интернет» в установщике) или WARP на весь трафик;
+- **мост вход → выход по IPv6, выход в интернет — только по IPv4**: IPv6-адрес моста нигде не светится
+  (установщик включает это сам на выходах с мостом).
 
 ## Параметры
 
@@ -73,6 +85,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 |---|---|
 | `PANEL_URL`, `API_TOKEN` | панель и токен (с токеном вопросы про вход пропускаются) |
 | `ROLE_ANS` | роль: `1` обычная/выход, `2` вход каскада |
+| `EXIT_MODE`, `EXIT_IP`, `EXIT_FALLBACK` | выход в интернет: `1` второй IPv4 (адрес в `EXIT_IP`), `2` WARP, `3` тот же IP; если со второго IP интернет не пошёл: `1` WARP, `2` основной |
+| `KEEP_V6_OUT` | `1` — не переводить выход каскада на IPv4 |
 | `NODE_NAME`, `NODE_DOMAIN` | имя ноды в панели, домен ноды |
 | `BRIDGE_ANS` | мост BRIDGE_IN на выходе: `y`/`n` |
 | `CDN_PUBLIC_DOMAIN`, `CDN_HOST_NAME` | Yandex CDN (пусто — без CDN), имя CDN-хоста |
@@ -101,6 +115,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | Скрипт | Параметры |
 |---|---|
 | `setup-auto.sh` | `KEEP_XHTTP_VISIBLE`, `PROBE_URL` |
+| `exit-ip.sh` | `EXIT_IP`, `PROFILE_UUID`; команда первым аргументом: `apply` / `status` / `revert` |
 | `panel-cleanup.sh` | `YES` (без подтверждения), `KEEP_DEFAULT_PROFILE=0`, `KEEP_BRIDGE=1` |
 | `node-update.sh` | `REBOOT` (`1`/`0`), `SKIP_APT`, `SKIP_VNEXT_CHECK`, `NODE_DIR` |
 | `node-firewall.sh` | `NODE_PORT`, `PANEL_IP`, `BRIDGE`, `BRIDGE_PEERS`, `SSH_RESTRICT`, `APPLY` |

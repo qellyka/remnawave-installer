@@ -391,13 +391,62 @@ fi
 read_clean "Публичный домен CDN (например cdn.example.com): " CDN_PUBLIC_DOMAIN 'A-Za-z0-9.-'
 ENABLE_CDN=false; [[ -n "$CDN_PUBLIC_DOMAIN" ]] && ENABLE_CDN=true
 
+# Адрес выхода: если клиент подключается к тому же IP, с которого уходит его трафик,
+# российские приложения (проверка «какой у меня IP») сдают этот адрес — и сервер банят
+# за дни. Подключение и выход должны идти с РАЗНЫХ адресов: второй IPv4 или WARP.
+EXIT_MODE="same"; EXIT_IP=""
+is_pub4() {  # публичный IPv4
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+  ! { [[ $a == 10 || $a == 127 || $a == 0 || $a -ge 224 ]] || [[ $a == 172 && $b -ge 16 && $b -le 31 ]] \
+      || [[ $a == 192 && $b == 168 ]] || [[ $a == 100 && $b -ge 64 && $b -le 127 ]] || [[ $a == 169 && $b == 254 ]]; }
+}
+if [[ "$NODE_ROLE" == "exit" ]]; then
+  _src4=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' || true)
+  EXIT_IP_CAND=""
+  for _a in $(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1); do
+    [[ "$_a" != "$_src4" ]] && is_pub4 "$_a" && { EXIT_IP_CAND="$_a"; break; }
+  done
+  hr
+  echo "  Адрес, с которого клиенты выходят в интернет (его видят сайты и «проверки IP»)."
+  echo "  ${C_YEL}Если он совпадает с адресом подключения, сервер банят за несколько дней:${C_RST}"
+  echo "  российские приложения узнают IP через проверки и сдают его."
+  echo "    1) второй IPv4 этого сервера — подключение к основному, выход со второго (рекомендуется)"
+  [[ -n "$EXIT_IP_CAND" ]] && echo "       ${C_DIM}на сервере уже есть второй адрес: $EXIT_IP_CAND${C_RST}"
+  echo "    2) Cloudflare WARP для всего трафика (бесплатно; медленнее, иногда капча Google)"
+  echo "    3) тот же IP, что и для подключения (как раньше — не рекомендуется)"
+  _xd=2; [[ -n "$EXIT_IP_CAND" ]] && _xd=1
+  while true; do
+    flush_input
+    { rw_ask _xm EXIT_MODE || read -rp "${Q}Выход [1/2/3, Enter — $_xd]: " _xm; }
+    _xm=$(printf '%s' "$_xm" | tr -d '[:space:]'); _xm="${_xm:-$_xd}"
+    [[ "$_xm" =~ ^[123]$ ]] && break
+    warn "Введи 1, 2 или 3."
+  done
+  case "$_xm" in
+    1) EXIT_MODE="second"
+       echo "  Второй IPv4 покупается у хостера как «дополнительный IP» (обычно 100–200 ₽/мес)."
+       echo "  ${C_DIM}A-запись домена ноды должна указывать на ОСНОВНОЙ адрес, не на второй.${C_RST}"
+       while true; do
+         read_clean "Второй IPv4${EXIT_IP_CAND:+ [$EXIT_IP_CAND]}: " EXIT_IP '0-9.'
+         EXIT_IP="${EXIT_IP:-$EXIT_IP_CAND}"
+         if is_pub4 "$EXIT_IP" && [[ "$EXIT_IP" != "$_src4" ]]; then break; fi
+         warn "Нужен публичный IPv4, отличный от основного ($_src4)."; EXIT_IP=""
+       done ;;
+    2) EXIT_MODE="warp" ;;
+    *) EXIT_MODE="same"; warn "Выход с адреса подключения: прямые хосты этой ноды долго не проживут." ;;
+  esac
+fi
+
 hr
 echo "  Cloudflare WARP — выход в интернет с IP Cloudflare вместо IP сервера."
 echo "    0) не использовать"
 echo "    1) весь трафик через WARP"
 echo "    2) только выбранные сервисы (ИИ, стриминг) — остальное напрямую"
 WARP_ANS=0
-if [[ "$NODE_ROLE" == "exit" ]]; then
+if [[ "$EXIT_MODE" == "warp" ]]; then
+  WARP_ANS=1; echo "  → весь трафик через WARP (выбрано выше)."
+elif [[ "$NODE_ROLE" == "exit" ]]; then
   { rw_ask WARP_ANS || read -rp "${Q}WARP [0/1/2, Enter — 0]: " WARP_ANS; }
 else
   echo "  (для входной ноды WARP не нужен — он включается на выходной)"
@@ -621,6 +670,7 @@ kv "SNI-роутер" "$([[ "$USE_ROUTER" == "true" ]] && echo "HAProxy на 443
 kv "Фрагментация" "$([[ "$ENABLE_FRAG" == "true" ]] && echo "ClientHello на хостах TCP (Final Mask)" || echo "нет")"
 kv "CDN" "$([[ "$ENABLE_CDN" == "true" ]] && echo "$CDN_PUBLIC_DOMAIN" || echo "нет")"
 kv "WARP" "$WARP_MODE"
+[[ "$NODE_ROLE" == "exit" ]] && kv "Выход в интернет" "$(case "$EXIT_MODE" in second) echo "второй IP $EXIT_IP";; warp) echo "WARP";; *) echo "тот же IP (не рекомендуется)";; esac)"
 [[ -n "$HOST_PREFIX" ]] && kv "Хосты" "$HOST_PREFIX …"
 printf '  %s╰─%s\n' "$C_MAG" "$C_RST"
 echo "  Проверь перед стартом:"
@@ -727,6 +777,65 @@ if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
     warn "IPv6-адрес есть, но IPv6 наружу не работает — трафик клиентов пойдёт только по IPv4."
   fi
 fi
+# Выход моста — только по IPv4: сайты и «проверки IP» видят IPv4-адрес выхода,
+# а IPv6, по которому к нему ходит вход, нигде не светится и не попадает в баны.
+if [[ "$ENABLE_BRIDGE" == "true" && "$DIRECT_V4" != "true" && "${KEEP_V6_OUT:-0}" != "1" ]]; then
+  DIRECT_V4=true; log "Выход каскада: трафик клиентов в интернет — только по IPv4 (IPv6 моста не светится)."
+fi
+
+# Второй IPv4 для выхода: адрес на интерфейсе (если хостер его не прописал), входящие
+# на него закрыты (сканер не найдёт на нём Reality), проверка, что интернет с него работает.
+exit_ip_undo() {
+  systemctl disable --now rw-exit-ip.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/rw-exit-ip.service /usr/local/bin/rw-exit-ip.sh
+  nft delete table inet rw_exitip 2>/dev/null || true
+  if [[ "${EXIT_IP_ADDED:-false}" == "true" ]]; then ip addr del "$EXIT_IP/32" dev "$EXIT_IF" 2>/dev/null || true; fi
+}
+if [[ "$EXIT_MODE" == "second" && -n "$EXIT_IP" ]]; then
+  log "Второй IP для выхода: $EXIT_IP"
+  EXIT_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+  EXIT_IP_ADDED=false
+  ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "$EXIT_IP" || EXIT_IP_ADDED=true
+  [[ "${RESOLVED:-}" == "$EXIT_IP" ]] && warn "$NODE_DOMAIN указывает на ВТОРОЙ адрес $EXIT_IP — переставь A-запись на основной (${PUBLIC_IP:-})."
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# Второй IPv4 — только для выхода в интернет (remnanode-deploy.sh).'
+    echo "EXIT_IP=$EXIT_IP; EXIT_IF=$EXIT_IF"
+    cat <<'RWX'
+ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qx "$EXIT_IP" || ip addr add "$EXIT_IP/32" dev "$EXIT_IF"
+if command -v nft >/dev/null 2>&1; then
+  nft delete table inet rw_exitip 2>/dev/null || true
+  printf 'table inet rw_exitip {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip daddr %s ct state new drop comment "rw-exit-ip"\n }\n}\n' "$EXIT_IP" | nft -f -
+fi
+exit 0
+RWX
+  } > /usr/local/bin/rw-exit-ip.sh
+  chmod +x /usr/local/bin/rw-exit-ip.sh
+  printf '%s\n' '[Unit]' 'Description=Remnawave: второй IPv4 для выхода' \
+    'After=network-online.target nftables.service' 'Wants=network-online.target' 'PartOf=nftables.service' \
+    '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/usr/local/bin/rw-exit-ip.sh' \
+    '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/rw-exit-ip.service
+  systemctl daemon-reload
+  systemctl enable --now rw-exit-ip.service >/dev/null 2>&1 || /usr/local/bin/rw-exit-ip.sh || true
+  command -v nft >/dev/null 2>&1 || warn "nft не найден — входящие на $EXIT_IP не закрыты."
+  _seen=$(curl -4 -s --max-time 10 --interface "$EXIT_IP" https://api.ipify.org 2>/dev/null || true)
+  [[ "$_seen" =~ ^[0-9.]+$ ]] || _seen=$(curl -4 -s --max-time 10 --interface "$EXIT_IP" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true)
+  if [[ "$_seen" == "$EXIT_IP" ]]; then
+    ok "Интернет с $EXIT_IP работает — сайты будут видеть его, а не ${PUBLIC_IP:-основной адрес}."
+    DIRECT_V4=true   # sendThrough с IPv4-адреса к IPv6-сайтам не уйдёт
+  else
+    warn "С адреса $EXIT_IP интернет не работает (ответ: ${_seen:-нет}). Адрес не выдан хостером"
+    warn "или не маршрутизируется — проверь в панели хостера, что он привязан к этому серверу."
+    exit_ip_undo; EXIT_IP=""
+    echo "    1) выход через WARP (весь трафик)"
+    echo "    2) выход с основного IP (не рекомендуется)"
+    flush_input
+    { rw_ask _xf EXIT_FALLBACK || read -rp "${Q}Что делаем [1/2, Enter — 1]: " _xf; }
+    if [[ "${_xf:-1}" == "2" ]]; then EXIT_MODE="same"
+    else EXIT_MODE="warp"; WARP_MODE="all"; fi
+  fi
+fi
+
 PANEL_IP=$(dig +short "$PANEL_HOST" A | tail -n1 || true)
 # Если панель за Cloudflare/CDN, DNS отдаёт IP прокси, а не сервера панели —
 # тогда правило на NODE_PORT заблокирует саму панель. Даём поправить.
@@ -1856,6 +1965,11 @@ if [[ "$WARP_MODE" != "off" ]]; then
     WARP_MODE="off"
   fi
 fi
+if [[ "$EXIT_MODE" == "warp" && "$WARP_MODE" == "off" ]]; then
+  warn "WARP не поднялся — трафик выходит с адреса подключения ($PUBLIC_IP). Прямые хосты этой ноды"
+  warn "долго не проживут: позже включи WARP (warp-rotate.sh, warp-domains.sh all) или второй IP (exit-ip.sh)."
+  EXIT_MODE="same"
+fi
 
 # ---------------------------------------------------------------------------
 # Xray НЕ подменяем. Образ node:latest уже несёт совместимый xray, а нода
@@ -2091,9 +2205,11 @@ rnd = (SUFFIX.split("-")[-1] or os.urandom(3).hex())[:6]
 # Уникальное имя (домен + рандом) — чтобы повторный прогон не ловил 409.
 PROFILE_NAME = (f"node-{safe}"[:23].rstrip("-")) + "-" + rnd
 
-profile_outbounds = [({"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}
-                      if os.environ.get("RW_DIRECT_V4") == "true" else {"tag": "direct", "protocol": "freedom"}),
-                     {"tag": "block", "protocol": "blackhole"}]
+_direct = {"tag": "direct", "protocol": "freedom"}
+if os.environ.get("RW_DIRECT_V4") == "true": _direct["settings"] = {"domainStrategy": "UseIPv4"}
+# второй IPv4: клиенты подключаются к основному адресу, а сайты видят этот
+if os.environ.get("RW_OUT_IP"): _direct["sendThrough"] = os.environ["RW_OUT_IP"]
+profile_outbounds = [_direct, {"tag": "block", "protocol": "blackhole"}]
 profile_rules = [
     {"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "direct"},
     # Клиенты НЕ должны ходить в локальную сеть/метадату сервера (169.254.169.254 и т.п.)
@@ -2488,7 +2604,7 @@ NODE_ADDRESS="$NODE_DOMAIN"
 log "Создаю профиль, ноду и хосты в панели..."
 env RW_RESULT_FILE="$WORK_DIR/result.json" RW_CDN_HOST_NAME="$CDN_HOST_NAME" \
   RW_WARP_MODE="$WARP_MODE" RW_WARP_OUTBOUND="$WARP_OUTBOUND_FILE" RW_WARP_DOMAINS="$WARP_DOMAINS" \
-  RW_DIRECT_V4="$DIRECT_V4" RW_EXIT_FILE="$EXIT_FILE" RW_ENTRY_RU_DIRECT="$ENTRY_RU_DIRECT" RW_ENTRY_EXTRA_DIRECT="$ENTRY_EXTRA_DIRECT" RW_CASCADE_TEMPLATE="$CASCADE_TEMPLATE" RW_TEMPLATE_KIND="$TEMPLATE_KIND" RW_TEMPLATE_PROXY_DOMAINS="$TEMPLATE_PROXY_DOMAINS" RW_FRAG="$ENABLE_FRAG" RW_EXIT_ADDR="$ENTRY_V6_ADDR" RW_GEO_CATRU="${GEO_HAS_CATRU:-true}" RW_SID_BRIDGE="$(openssl rand -hex 8)" RW_BRIDGE_PATH="/$(openssl rand -hex 8)/" \
+  RW_DIRECT_V4="$DIRECT_V4" RW_OUT_IP="$EXIT_IP" RW_EXIT_FILE="$EXIT_FILE" RW_ENTRY_RU_DIRECT="$ENTRY_RU_DIRECT" RW_ENTRY_EXTRA_DIRECT="$ENTRY_EXTRA_DIRECT" RW_CASCADE_TEMPLATE="$CASCADE_TEMPLATE" RW_TEMPLATE_KIND="$TEMPLATE_KIND" RW_TEMPLATE_PROXY_DOMAINS="$TEMPLATE_PROXY_DOMAINS" RW_FRAG="$ENABLE_FRAG" RW_EXIT_ADDR="$ENTRY_V6_ADDR" RW_GEO_CATRU="${GEO_HAS_CATRU:-true}" RW_SID_BRIDGE="$(openssl rand -hex 8)" RW_BRIDGE_PATH="/$(openssl rand -hex 8)/" \
   RW_NODE_NAME="$NODE_NAME" RW_NODE_DOMAIN="$NODE_DOMAIN" RW_NODE_ADDRESS="$NODE_ADDRESS" \
   RW_NODE_PORT="$NODE_PORT" RW_HOST_PREFIX="$HOST_PREFIX" RW_TAG_SUFFIX="$TAG_SUFFIX" \
   RW_SNI_DONOR="$SNI_DONOR" RW_SELF_STEAL="$SELF_STEAL" RW_PORT_SS_LOCAL="$PORT_SS_LOCAL" \
@@ -2765,6 +2881,13 @@ else
   kv "Маскировка" "SNI-донор $SNI_DONOR"
 fi
 [[ -n "$HOST_PREFIX" ]] && kv "Хосты" "$HOST_PREFIX …"
+if [[ "$NODE_ROLE" == "exit" ]]; then
+  case "$EXIT_MODE" in
+    second) kv "Выход в интернет" "второй IP $EXIT_IP (входящие на него закрыты)" ;;
+    warp)   kv "Выход в интернет" "WARP — адрес подключения сайтам не виден" ;;
+    *)      kv "Выход в интернет" "${C_YEL}тот же IP, что и для подключения — не рекомендуется${C_RST}" ;;
+  esac
+fi
 if [[ "$WARP_MODE" != "off" ]]; then
   kv "WARP" "$WARP_MODE · выход ${WARP_EXIT_INFO%% *} (${WARP_EXIT_INFO#* })"
 fi
