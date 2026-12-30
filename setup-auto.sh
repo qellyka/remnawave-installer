@@ -3,8 +3,13 @@
 #  setup-auto.sh — хост «Автовыбор» + приведение хостов и шаблонов в порядок
 #
 #  Через API панели:
-#    • шаблон «auto»: в балансировщик попадают ТОЛЬКО хосты «<флаг> XX | Reality XHTTP»,
-#      проверка раз в 5 минут и по очереди (не всплеск рукопожатий каждые 30 с);
+#    • шаблон «auto»: в балансировщик попадают ТОЛЬКО хосты «<флаг> XX | Reality XHTTP»;
+#      проверка — СКАЧИВАНИЕМ 64 КБ (burstObservatory, GET), а не generate_204: ТСПУ
+#      «замораживает» путь после ~16 КБ, маленькая проба проходит, и балансировщик
+#      выбирал мёртвый хост. Пробы разнесены во времени (без всплеска рукопожатий);
+#    • профили нод: мост «to-exit» из «settings.vnext» в плоский формат — Xray 26.12.22
+#      убрал vnext, и вход с ним после обновления не запустится; + xmux на мосту;
+#    • хосты «… | Reality XHTTP» — явный xmux: не больше 2–3 соединений (правило ТСПУ);
 #    • шаблоны «auto», «Split RU», «Cascade RU»: domainStrategy IPOnDemand
 #      (с IPIfNonMatch правило geoip:ru для доменов не срабатывало);
 #    • хосты «… | Reality XHTTP» — скрыты (живут только внутри автовыбора),
@@ -12,7 +17,8 @@
 #    • создаёт хост «🇪🇺 Автовыбор», если его нет.
 #  Запуск (на любом сервере):
 #     PANEL_URL=panel.example.com bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/setup-auto.sh)
-#  Переменные: API_TOKEN (иначе /root/.rw_node_token), DRY_RUN=1, KEEP_XHTTP_VISIBLE=1
+#  Переменные: API_TOKEN (иначе /root/.rw_node_token), DRY_RUN=1, KEEP_XHTTP_VISIBLE=1,
+#              PROBE_URL (URL проверки автовыбора; ответ должен быть > 16 КБ)
 # =============================================================================
 set -euo pipefail
 TOKEN_FILE="/root/.rw_node_token"
@@ -25,7 +31,7 @@ API_TOKEN="${API_TOKEN:-}"
 [[ -n "$API_TOKEN" ]] || { read -rsp "API-токен панели: " API_TOKEN; echo; API_TOKEN="$(printf '%s' "$API_TOKEN" | tr -d '[:space:]')"; }
 
 RW_PANEL_URL="$PANEL_URL" RW_API_TOKEN="$API_TOKEN" RW_DRY="${DRY_RUN:-0}" \
-RW_KEEP_VIS="${KEEP_XHTTP_VISIBLE:-0}" python3 - <<'PYEOF'
+RW_KEEP_VIS="${KEEP_XHTTP_VISIBLE:-0}" RW_PROBE_URL="${PROBE_URL:-}" python3 - <<'PYEOF'
 import json, os, sys, urllib.request, urllib.error
 P = os.environ["RW_PANEL_URL"].rstrip("/"); T = os.environ["RW_API_TOKEN"]
 DRY = os.environ["RW_DRY"] == "1"; KEEP_VIS = os.environ["RW_KEEP_VIS"] == "1"
@@ -44,6 +50,8 @@ def write(m, p, b, what):
     if DRY: print(f"  [DRY] {what}"); return None
     r = api(m, p, b); done(what, r); return r
 
+PROBE_URL = os.environ.get("RW_PROBE_URL") or "https://speed.cloudflare.com/__down?bytes=65536"
+XMUX = {"maxConnections": "2-3", "cMaxReuseTimes": 0, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
 BANK = ["domain:tbank-online.com", "domain:skcrtxr.com", "domain:tinkoff.com",
         "domain:sberbank.com", "domain:alfabank.com", "domain:vtb.com"]
 tl = api("GET", "/api/subscription-templates")["templates"]
@@ -63,12 +71,37 @@ for name in ("auto", "Split RU", "Cascade RU"):
             r["domain"] += [d for d in BANK if d not in r["domain"]]
             break
     if name == "auto":
-        ob = j.setdefault("observatory", {}); ob["probeInterval"] = "5m"; ob["enableConcurrency"] = False
+        # observatory закрывает ответ, не читая тело; burstObservatory c GET читает целиком
+        sel = (j.get("observatory") or {}).get("subjectSelector") or ["auto"]
+        j.pop("observatory", None)
+        j["burstObservatory"] = {"subjectSelector": sel, "pingConfig": {
+            "destination": PROBE_URL, "connectivity": "", "httpMethod": "GET",
+            "interval": "2m", "sampling": 3, "timeout": "15s"}}
         for ih in (j.get("remnawave") or {}).get("injectHosts", []):
             ih.setdefault("selector", {})["pattern"] = r"^\S+\s+[A-Z]{2}\s*\|\s*Reality XHTTP"
     write("PATCH", "/api/subscription-templates", {"uuid": u, "templateJson": j},
-          f"«{name}»: IPOnDemand, банки напрямую" + (", проверка 5m без всплеска, только Reality XHTTP" if name == "auto" else ""))
+          f"«{name}»: IPOnDemand, банки напрямую" + (", проверка скачиванием 64 КБ, только Reality XHTTP" if name == "auto" else ""))
 
+print("Профили нод:")
+# Xray 26.12.22 удалил «settings.vnext» у VLESS-outbound: профиль входа с мостом в старом
+# формате после обновления образа ноды просто не запустится. Плоский формат понимает и 26.11.x.
+profs = api("GET", "/api/config-profiles"); profs = profs.get("configProfiles", profs) if isinstance(profs, dict) else profs
+for p in profs or []:
+    full = api("GET", f"/api/config-profiles/{p['uuid']}"); cfg = (full or {}).get("config") or {}
+    changed = []
+    for o in cfg.get("outbounds", []):
+        st = o.get("settings") or {}
+        if o.get("protocol") in ("vless", "vmess", "trojan") and isinstance(st.get("vnext"), list) and st["vnext"]:
+            v = st["vnext"][0]; u = (v.get("users") or [{}])[0]
+            flat = {"address": v.get("address"), "port": v.get("port"), **u}
+            if o.get("protocol") == "vless": flat.setdefault("encryption", "none")
+            o["settings"] = flat; changed.append(o.get("tag"))
+        xs = (o.get("streamSettings") or {}).get("xhttpSettings")
+        if o.get("tag") == "to-exit" and isinstance(xs, dict) and "xmux" not in (xs.get("extra") or {}):
+            xs.setdefault("extra", {})["xmux"] = XMUX; changed.append("to-exit xmux")
+    if changed:
+        write("PATCH", "/api/config-profiles", {"uuid": p["uuid"], "config": cfg},
+              f"«{p.get('name')}»: {', '.join(changed)} -> плоский формат / xmux")
 print("Хосты:")
 hosts = api("GET", "/api/hosts"); hosts = hosts.get("hosts", hosts) if isinstance(hosts, dict) else hosts
 have_auto = None
@@ -76,6 +109,9 @@ for h in hosts or []:
     rm = h.get("remark") or ""
     if h.get("xrayJsonTemplateUuid") == AUTO or "Автовыбор" in rm:
         have_auto = h; continue
+    if "Reality XHTTP" in rm and "xmux" not in (h.get("xhttpExtraParams") or {}):
+        xp = dict(h.get("xhttpExtraParams") or {}); xp["xmux"] = XMUX
+        write("PATCH", "/api/hosts", {"uuid": h["uuid"], "xhttpExtraParams": xp}, f"«{rm}» -> xmux: не больше 2–3 соединений")
     if "Reality XHTTP" in rm and not KEEP_VIS:
         if not h.get("isHidden"):
             write("PATCH", "/api/hosts", {"uuid": h["uuid"], "isHidden": True}, f"«{rm}» -> скрыт (только в автовыборе)")
