@@ -2207,6 +2207,17 @@ created = {}
 # банк видит страницу с российского IP, а проверки — с иностранного, и блокирует вход.
 BANK_DIRECT = ["domain:tbank-online.com", "domain:skcrtxr.com", "domain:tinkoff.com",
                "domain:sberbank.com", "domain:alfabank.com", "domain:vtb.com"]
+# Ozon, WB, Авито, «Моя Москва», «Налоги ФЛ» и др. сверяют IP: адрес хостинга (в том числе
+# российского входа) для них — «VPN». Часть их доменов не в .ru, поэтому перечислены явно.
+RU_APPS = [  # маркетплейсы, VK, Яндекс и госсервисы, которые сверяют IP (хостинг = «VPN»)
+    "domain:ozon.ru", "domain:ozon.com", "domain:ozonru.me", "domain:ozonusercontent.com", "domain:ozonecdn.net",
+    "domain:ozon.st", "domain:ozon.tech", "domain:ozon.travel", "domain:ozon.by",
+    "domain:wildberries.ru", "domain:wb.ru", "domain:wbbasket.ru", "domain:wbstatic.net",
+    "domain:wbcontent.net", "domain:wildberries.by", "domain:avito.ru", "domain:avito.st",
+    "domain:vk.com", "domain:vk.me", "domain:vkuser.net", "domain:vkuservideo.net", "domain:userapi.com",
+    "domain:mycdn.me", "domain:yandex.com", "domain:yandex.net", "domain:yastatic.net",
+    "domain:okko.tv", "domain:premier.one", "domain:lenta.com", "domain:gosuslugi.com",
+    "domain:mos.ru", "domain:nalog.gov.ru"]
 CASCADE_TPL_JSON = {
     "dns": {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIP"},
     "routing": {
@@ -2218,7 +2229,7 @@ CASCADE_TPL_JSON = {
             {"ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
                     "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10", "::1/128"],
              "outboundTag": "direct"},
-            {"domain": ["domain:gosuslugi.ru", "domain:gu-st.ru", "domain:gov.ru"] + BANK_DIRECT,
+            {"domain": ["domain:gosuslugi.ru", "domain:gu-st.ru", "domain:gov.ru"] + BANK_DIRECT + RU_APPS,
              "outboundTag": "direct"},
             {"network": "tcp,udp", "outboundTag": "proxy"},
         ]},
@@ -2248,7 +2259,8 @@ def split_tpl():
         {"domain": ["domain:ru", "domain:su", "domain:xn--p1ai", "domain:yandex.com", "domain:yandex.net",
                     "domain:yastatic.net", "domain:ya.ru", "domain:vk.com", "domain:vk.ru", "domain:userapi.com",
                     "domain:vkuser.net", "domain:mycdn.me", "domain:ozone.ru", "domain:wbstatic.net",
-                    "domain:wbbasket.ru"] + BANK_DIRECT, "outboundTag": "direct"},
+                    "domain:wbbasket.ru"] + BANK_DIRECT + [d for d in RU_APPS if not d.endswith(".ru")],
+         "outboundTag": "direct"},
         {"ip": ["geoip:ru"], "outboundTag": "direct"},
         {"network": "tcp,udp", "outboundTag": "proxy"}]
     t = json.loads(json.dumps(CASCADE_TPL_JSON))

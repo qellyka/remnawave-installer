@@ -10,7 +10,8 @@
 #    • профили нод: мост «to-exit» из «settings.vnext» в плоский формат — Xray 26.12.22
 #      убрал vnext, и вход с ним после обновления не запустится; + xmux на мосту;
 #    • хосты «… | Reality XHTTP» — явный xmux: не больше 2–3 соединений (правило ТСПУ);
-#    • шаблоны «auto», «Split RU», «Cascade RU»: domainStrategy IPOnDemand
+#    • шаблоны «auto», «Split RU», «Cascade RU»: domainStrategy IPOnDemand;
+#      банки, Ozon, WB, Авито, VK, Яндекс, mos.ru, nalog.gov.ru — напрямую с устройства
 #      (с IPIfNonMatch правило geoip:ru для доменов не срабатывало);
 #    • хосты «… | Reality XHTTP» — скрыты (живут только внутри автовыбора),
 #      остальные хосты без шаблона получают «Split RU»;
@@ -54,6 +55,15 @@ PROBE_URL = os.environ.get("RW_PROBE_URL") or "https://speed.cloudflare.com/__do
 XMUX = {"maxConnections": "2-3", "cMaxReuseTimes": 0, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
 BANK = ["domain:tbank-online.com", "domain:skcrtxr.com", "domain:tinkoff.com",
         "domain:sberbank.com", "domain:alfabank.com", "domain:vtb.com"]
+RU_APPS = [  # маркетплейсы, VK, Яндекс и госсервисы, которые сверяют IP (хостинг = «VPN»)
+    "domain:ozon.ru", "domain:ozon.com", "domain:ozonru.me", "domain:ozonusercontent.com", "domain:ozonecdn.net",
+    "domain:ozon.st", "domain:ozon.tech", "domain:ozon.travel", "domain:ozon.by",
+    "domain:wildberries.ru", "domain:wb.ru", "domain:wbbasket.ru", "domain:wbstatic.net",
+    "domain:wbcontent.net", "domain:wildberries.by", "domain:avito.ru", "domain:avito.st",
+    "domain:vk.com", "domain:vk.me", "domain:vkuser.net", "domain:vkuservideo.net", "domain:userapi.com",
+    "domain:mycdn.me", "domain:yandex.com", "domain:yandex.net", "domain:yastatic.net",
+    "domain:okko.tv", "domain:premier.one", "domain:lenta.com", "domain:gosuslugi.com",
+    "domain:mos.ru", "domain:nalog.gov.ru"]
 tl = api("GET", "/api/subscription-templates")["templates"]
 byname = {t["name"]: t["uuid"] for t in tl if t["templateType"] == "XRAY_JSON"}
 AUTO, SPLIT = byname.get("auto"), byname.get("Split RU")
@@ -68,7 +78,9 @@ for name in ("auto", "Split RU", "Cascade RU"):
     # банки/антифрод не в .ru — напрямую (иначе банк видит два разных IP и не пускает)
     for r in j["routing"].get("rules", []):
         if r.get("outboundTag") == "direct" and any(d in ("domain:ru", "domain:gosuslugi.ru") for d in r.get("domain", [])):
-            r["domain"] += [d for d in BANK if d not in r["domain"]]
+            # в Split RU и auto .ru уже напрямую — добавляем только домены вне .ru
+            extra = BANK + [d for d in RU_APPS if not (d.endswith(".ru") and "domain:ru" in r["domain"])]
+            r["domain"] += [d for d in extra if d not in r["domain"]]
             break
     if name == "auto":
         # observatory закрывает ответ, не читая тело; burstObservatory c GET читает целиком
@@ -80,7 +92,7 @@ for name in ("auto", "Split RU", "Cascade RU"):
         for ih in (j.get("remnawave") or {}).get("injectHosts", []):
             ih.setdefault("selector", {})["pattern"] = r"^\S+\s+[A-Z]{2}\s*\|\s*Reality XHTTP"
     write("PATCH", "/api/subscription-templates", {"uuid": u, "templateJson": j},
-          f"«{name}»: IPOnDemand, банки напрямую" + (", проверка скачиванием 64 КБ, только Reality XHTTP" if name == "auto" else ""))
+          f"«{name}»: IPOnDemand, банки и маркетплейсы напрямую" + (", проверка скачиванием 64 КБ, только Reality XHTTP" if name == "auto" else ""))
 
 print("Профили нод:")
 # Xray 26.12.22 удалил «settings.vnext» у VLESS-outbound: профиль входа с мостом в старом
