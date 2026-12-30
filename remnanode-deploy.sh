@@ -1169,7 +1169,7 @@ for p in profs or []:
         except urllib.error.HTTPError:
             print(f"пропускаю {tag}: нет сервисного пользователя {user}", file=sys.stderr); continue
         cc = (node.get("countryCode") or "").upper()
-        res.append({"node": node.get("name"), "country": "" if cc == "XX" else cc,
+        res.append({"node": node.get("name"), "nodeUuid": node.get("uuid"), "country": "" if cc == "XX" else cc,
                     "address": node.get("address"),
                     "port": (443 if (ib.get("listen") or "") in ("127.0.0.1", "::1", "localhost") else ib.get("port")),
                     "uuid": u.get("vlessUuid"), "sni": (rs.get("serverNames") or [""])[0],
@@ -2470,8 +2470,20 @@ if EXIT_FILE and TPL_NAME:
                 TPL_UUID = uuid_
                 elog(f"  Создан шаблон «{TPL_NAME}» ({'российские сайты' if TPL_KIND == 'split' else 'госсайты'} — напрямую с устройства).")
 
+# Ноды хоста в панели: своя нода; у входа каскада — ещё и выход, через который идёт трафик.
+HOST_NODES = [NODE_UUID]
+if EXIT_FILE and os.path.exists(EXIT_FILE):
+    _ex = json.load(open(EXIT_FILE)); _exn = _ex.get("nodeUuid")
+    if not _exn:
+        _all = api("GET", "/api/nodes", fatal=False)
+        _all = (_all.get("response") if isinstance(_all, dict) else None) or []
+        _all = _all.get("nodes", _all) if isinstance(_all, dict) else _all
+        _exn = next((n.get("uuid") for n in _all if n.get("name") == _ex.get("node")), None)
+    if _exn and _exn != NODE_UUID: HOST_NODES.append(_exn)
+
 def mkhost(tag, payload):
     payload["inbound"] = {"configProfileUuid": PROFILE_UUID, "configProfileInboundUuid": tag_uuid[tag]}
+    payload["nodes"] = list(HOST_NODES)
     if TPL_UUID:
         payload["xrayJsonTemplateUuid"] = TPL_UUID
     if FRAG and tag in (T_GRPC, T_XHTTP):
