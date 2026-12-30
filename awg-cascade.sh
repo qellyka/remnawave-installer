@@ -106,7 +106,8 @@ awg-cascade.sh — каскад на AmneziaWG 3.1 между двумя сер�
 
 Команды:  exit | entry | add ИМЯ | del ИМЯ | list | show ИМЯ | status | uninstall
 Параметры: --port N (UDP-порт), --out-ip IP (выход: второй IPv4 для трафика в интернет),
-           --link СТРОКА (вход), --dns "1.1.1.1, 8.8.8.8" (DNS клиентов)
+           --link СТРОКА (вход), --link-v6 only|prefer (звено вход → выход: только IPv6 — по умолчанию, если у выхода есть IPv6 / IPv6 с откатом на IPv4),
+           --dns "1.1.1.1, 8.8.8.8" (DNS клиентов), --entry-addr (адрес входа в конфигах клиентов)
 EOF
 }
 
@@ -212,8 +213,11 @@ free_udp_port() {
   echo 51820
 }
 pub4() { curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p'; }
-pub6() { local a; a=$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -v '^f[cd]' | head -1)
-         [[ -n "$a" ]] && ip -6 route get 2001:4860:4860::8888 >/dev/null 2>&1 && echo "$a"; }
+pub6() {  # публичный IPv6 сервера: адрес, с которого он реально ходит наружу
+  local a
+  a=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | grep -oE 'src [0-9a-fA-F:]+' | awk '{print $2}')
+  [[ -n "$a" && ! "$a" =~ ^f[cdeCDE] ]] || a=$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -vi '^f[cd]' | head -1)
+  [[ -n "$a" ]] && ip -6 route get 2001:4860:4860::8888 >/dev/null 2>&1 && echo "$a"; }
 wan_if() { ip -4 route show default 2>/dev/null | awk '{print $5; exit}'; }
 
 # ---------------------------------------------------------------- хук PostUp/PostDown
@@ -223,8 +227,8 @@ write_hook() {
 # awg-cascade: правила для интерфейсов каскада (вызывается из PostUp/PostDown awg-quick).
 ACT="$1"; IF="$2"; STATE_DIR="${STATE_DIR:-/etc/awg-cascade}"
 ENV="$STATE_DIR/$IF.env"; [[ -r "$ENV" ]] || exit 0
-ROLE= PORT= NET= OUT_IP= PEER_NET= TABLE=7077 UPLINK=awgx LOCAL_IP=
-while IFS= read -r l; do k="${l%%=*}"; v="${l#*=}"; case "$k" in ROLE|PORT|NET|OUT_IP|PEER_NET|TABLE|UPLINK|LOCAL_IP) printf -v "$k" '%s' "$v" ;; esac; done < "$ENV"
+ROLE= PORT= NET= OUT_IP= PEER_NET= TABLE=7077 UPLINK=awgx LOCAL_IP= V6_ONLY=0
+while IFS= read -r l; do k="${l%%=*}"; v="${l#*=}"; case "$k" in ROLE|PORT|NET|OUT_IP|PEER_NET|TABLE|UPLINK|LOCAL_IP|V6_ONLY) printf -v "$k" '%s' "$v" ;; esac; done < "$ENV"
 T="awgc_$IF"; C="awgc-$IF"
 ipt() { command -v iptables >/dev/null 2>&1 && iptables "$@" 2>/dev/null; }
 del_marked() {  # снять наши правила из inet filter input и из iptables
@@ -240,7 +244,13 @@ if [[ "$ACT" == "up" ]]; then
   sysctl -qw net.ipv4.ip_forward=1
   sysctl -qw "net.ipv4.conf.$IF.rp_filter=0" 2>/dev/null
   [[ "$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)" == "1" ]] && sysctl -qw net.ipv4.conf.all.rp_filter=2
-  del_marked; nft delete table ip "$T" 2>/dev/null
+  del_marked; nft delete table ip "$T" 2>/dev/null; nft delete table inet "${T}_v6only" 2>/dev/null
+  # звено только по IPv6: по IPv4 порт закрыт — сканер IPv4-адреса ничего не найдёт
+  [[ "$V6_ONLY" == "1" && -n "$PORT" ]] && nft -f - <<NFT
+table inet ${T}_v6only {
+  chain awgc_in { type filter hook input priority -10; policy accept; meta nfproto ipv4 udp dport $PORT drop; }
+}
+NFT
   # порт AWG — в базовом фаерволе (если он есть и по умолчанию всё закрывает)
   [[ -n "$PORT" ]] && nft list chain inet filter input >/dev/null 2>&1 \
     && nft insert rule inet filter input udp dport "$PORT" accept comment "\"$C\""
@@ -275,7 +285,7 @@ NFT
       ;;
   esac
 else
-  del_marked; nft delete table ip "$T" 2>/dev/null
+  del_marked; nft delete table ip "$T" 2>/dev/null; nft delete table inet "${T}_v6only" 2>/dev/null
   case "$ROLE" in
     uplink)  ip route del default dev "$IF" table "$TABLE" 2>/dev/null; ip rule del from "$LOCAL_IP" table "$TABLE" 2>/dev/null ;;
     clients) ip rule del from "$NET" table "$TABLE" 2>/dev/null; ip rule del to "$NET" lookup main 2>/dev/null ;;
@@ -319,6 +329,14 @@ cmd_exit() {
   gen_obf L
   v4="${PUB4:-$(pub4 || true)}"; v6="${PUB6-$(pub6 || true)}"
   [[ -n "$v4$v6" ]] || die "Не определил внешний адрес сервера."
+  if [[ -z "$v6" ]]; then
+    warn "У выхода нет рабочего IPv6 — звено вход → выход пойдёт только по IPv4."
+    [[ "${LINK_V6:-}" == "only" ]] && die "Задано --link-v6 only, а IPv6 у выхода нет. Включи IPv6 у хостера."
+  else
+    ok "IPv6 выхода: $v6 — звено пойдёт по нему."
+  fi
+  local v6only=0
+  [[ -n "$v6" && "${LINK_V6:-only}" == "only" ]] && v6only=1
   # второй IPv4 из remnanode-deploy / exit-ip.sh — подхватываем сам
   out="${OUT_IP:-}"
   [[ -z "$out" && -s /usr/local/bin/rw-exit-ip.sh ]] && out=$(sed -n 's/^EXIT_IP=\([0-9.]*\);.*/\1/p' /usr/local/bin/rw-exit-ip.sh)
@@ -345,14 +363,15 @@ PresharedKey = $psk
 AllowedIPs = 10.$oct.2/32
 EOF
   )
-  save_env "$STATE_DIR/$UPLINK.env" ROLE=exit "PORT=$port" "NET=$net" "OUT_IP=$out"
+  save_env "$STATE_DIR/$UPLINK.env" ROLE=exit "PORT=$port" "NET=$net" "OUT_IP=$out" "V6_ONLY=$v6only"
   iface_up "$UPLINK"
   # строка для входа: всё, что нужно второй стороне (секрет — передавай по SSH, не в чат)
   local link
   link=$(printf '%s\n' "V=1" "EXIT_V4=$v4" "EXIT_V6=$v6" "PORT=$port" "OCT=$oct" "EXIT_PUB=$exit_pub" \
-         "ENT_PRIV=$ent_priv" "PSK=$psk" "S=$L_S" "HPK=$L_HPK" "CPA=$L_CPA" "JC=$L_JC" "JMIN=$L_JMIN" "JMAX=$L_JMAX" \
+         "ENT_PRIV=$ent_priv" "PSK=$psk" "S=$L_S" "HPK=$L_HPK" "CPA=$L_CPA" "JC=$L_JC" "JMIN=$L_JMIN" "JMAX=$L_JMAX" "V6ONLY=$v6only" \
          | base64 -w0)
   ( umask 077; echo "awgc1:$link" > "$STATE_DIR/link.txt" )
+  [[ "$v6only" == 1 ]] && ok "Звено — только по IPv6: по IPv4 порт $port закрыт."
   ok "Выход готов: UDP $port (${v4:-}${v4:+ }${v6:+[$v6]})."
   echo
   echo "  ${C_B}На входе (российский сервер) выполни:${C_0}"
@@ -368,14 +387,14 @@ cmd_entry() {
   [[ -n "$link" ]] || { rw_ask LINK || read -rp "  Строка с выхода (awgc1:…): " LINK; link="$LINK"; }
   link="$(printf '%s' "$link" | tr -d '[:space:]')"; link="${link#awgc1:}"
   local raw; raw=$(printf '%s' "$link" | base64 -d 2>/dev/null) || die "Строка повреждена (не base64)."
-  local V= EXIT_V4= EXIT_V6= PORT_X= OCT= EXIT_PUB= ENT_PRIV= PSK= L_S= L_HPK= L_CPA= L_JC= L_JMIN= L_JMAX= k v
+  local V= EXIT_V4= EXIT_V6= PORT_X= OCT= EXIT_PUB= ENT_PRIV= PSK= L_S= L_HPK= L_CPA= L_JC= L_JMIN= L_JMAX= V6ONLY=0 k v
   local line
   while IFS= read -r line; do
     k="${line%%=*}"; v="${line#*=}"
     case "$k" in
       V) V="$v" ;; EXIT_V4) EXIT_V4="$v" ;; EXIT_V6) EXIT_V6="$v" ;; PORT) PORT_X="$v" ;; OCT) OCT="$v" ;;
       EXIT_PUB) EXIT_PUB="$v" ;; ENT_PRIV) ENT_PRIV="$v" ;; PSK) PSK="$v" ;; S) L_S="$v" ;; HPK) L_HPK="$v" ;;
-      CPA) L_CPA="$v" ;; JC) L_JC="$v" ;; JMIN) L_JMIN="$v" ;; JMAX) L_JMAX="$v" ;;
+      CPA) L_CPA="$v" ;; JC) L_JC="$v" ;; JMIN) L_JMIN="$v" ;; JMAX) L_JMAX="$v" ;; V6ONLY) V6ONLY="$v" ;;
     esac
   done <<< "$raw"
   [[ "$V" == 1 && "$PORT_X" =~ ^[0-9]+$ && "$OCT" =~ ^[0-9]+\.[0-9]+$ && -n "$EXIT_PUB" && -n "$ENT_PRIV" && -n "$L_HPK" ]] \
@@ -385,7 +404,16 @@ cmd_entry() {
   # адрес выхода: IPv6, если у входа есть IPv6 (такие адреса банят реже), иначе IPv4
   local ep="" ep6="" ep4=""
   [[ -n "$EXIT_V6" ]] && ep6="[$EXIT_V6]:$PORT_X"; [[ -n "$EXIT_V4" ]] && ep4="$EXIT_V4:$PORT_X"
-  if [[ -n "$ep6" && -n "${PUB6-$(pub6 || true)}" && "${PREFER_V4:-0}" != "1" ]]; then ep="$ep6"; else ep="$ep4"; fi
+  local my6; my6="${PUB6-$(pub6 || true)}"
+  [[ "$V6ONLY" == "1" && -z "${LINK_V6:-}" ]] && LINK_V6=only   # выход принимает звено только по IPv6
+  if [[ "${LINK_V6:-prefer}" == "only" ]]; then
+    # только IPv6: без отката на IPv4 — IPv4-адрес выхода в звене не участвует вовсе
+    [[ -n "$ep6" ]] || die "У выхода нет IPv6 (в строке его нет) — звено по IPv6 невозможно."
+    [[ -n "$my6" ]] || die "У этого сервера нет рабочего IPv6 — включи его у хостера (нужен маршрут наружу)."
+    ep="$ep6"; ep4=""
+    ok "Звено вход → выход: только IPv6 ($my6 → [$EXIT_V6])."
+  elif [[ -n "$ep6" && -n "$my6" && "${LINK_V6:-prefer}" != "off" ]]; then ep="$ep6"
+  else ep="$ep4"; fi
   [[ -n "$ep" ]] || die "У выхода только IPv6, а у этого сервера IPv6 нет."
   write_uplink() {
     ( umask 077; cat > "$CONF_DIR/$UPLINK.conf" <<EOF
@@ -416,6 +444,7 @@ EOF
       warn "По IPv6 выход не ответил — пробую IPv4."; ep="$ep4"; write_uplink "$ep"; iface_up "$UPLINK"
       wait_handshake "$UPLINK" 20 || die "Выход не отвечает ни по IPv6, ни по IPv4. Проверь, что UDP $PORT_X открыт у хостера выхода."
     else
+      [[ "$ep" == "$ep6" ]] && die "Выход $ep не отвечает по IPv6. Проверь: ping -6 $EXIT_V6 с этого сервера и что UDP $PORT_X по IPv6 открыт у хостера выхода."
       die "Выход $ep не отвечает. Проверь, что UDP $PORT_X открыт у хостера выхода."
     fi
   fi
