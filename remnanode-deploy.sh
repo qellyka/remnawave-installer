@@ -583,6 +583,16 @@ apt_run "Ставлю зависимости (python3, openssl, nftables...)" \
   apt-get install -y -q curl python3 openssl dnsutils ca-certificates gnupg unzip tar nftables iproute2 \
   || die "apt-get не смог поставить зависимости"
 
+# CVE-2026-98432 (дек. 2026): удалённый root через рукопожатие IPv4 TCP в ядре Linux,
+# CVSS 9.8; отключение MPTCP НЕ лечит — нужно новое ядро и перезагрузка.
+KERNEL_WARN=""
+if apt list --upgradable 2>/dev/null | grep -qE '^linux-(image|generic|virtual)'; then
+  KERNEL_WARN="есть обновление ядра"
+elif [[ -f /var/run/reboot-required ]] && grep -qs linux /var/run/reboot-required.pkgs; then
+  KERNEL_WARN="новое ядро установлено, но сервер не перезагружен"
+fi
+[[ -n "$KERNEL_WARN" ]] && warn "Ядро: $KERNEL_WARN (CVE-2026-98432, удалённый root). После установки: node-update.sh"
+
 # Случайный NODE_PORT (20000–59999), не занятый и не совпадающий с портами ноды.
 pick_node_port() {
   local p i
@@ -1318,6 +1328,12 @@ else
   warn "Не смог скачать заглушку — кладу минимальную."
   echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Service</title></head><body><h1>It works</h1></body></html>' > /var/www/html/index.html
 fi
+# Одинаковая заглушка и /health на всех нодах — готовый признак для кластеризации:
+# нашли одну — по совпадению содержимого находят остальные. Делаем каждую уникальной.
+DECOY_BUILD="$(openssl rand -hex 6)"
+sed -i "s#</head>#<meta name=\"build\" content=\"${DECOY_BUILD}\">\n<!-- r${DECOY_BUILD} $(date -u +%Y%m%d) -->\n</head>#" /var/www/html/index.html 2>/dev/null || true
+HEALTH_SVC="$(shuf -n1 -e edge-gateway media-gateway asset-proxy static-cache api-edge content-router 2>/dev/null || echo edge-gateway)"
+HEALTH_VER="$(( RANDOM % 5 + 1 )).$(( RANDOM % 20 )).$(( RANDOM % 30 ))"
 chmod -R a+rX /var/www/html
 
 # self-steal: публичный 443 занимает Reality, сайт Caddy — на 127.0.0.1:9443
@@ -1376,10 +1392,12 @@ cat > /etc/caddy/Caddyfile <<EOF
 	root * /var/www/html
 	handle /health {
 		header Content-Type application/json
-		respond \`{"status":"ok","service":"media-gateway","version":"4.2.1"}\` 200
+		respond \`{"status":"ok","service":"$HEALTH_SVC","version":"$HEALTH_VER"}\` 200
 	}
 $CADDY_CDN_BLOCK
 	handle {
+		# сжатие только статики: на CDN-путь (стрим XHTTP) encode не действует
+		encode zstd gzip
 		file_server
 	}
 }
@@ -2024,12 +2042,17 @@ if EXIT_FILE and os.path.exists(EXIT_FILE):
     ex = json.load(open(EXIT_FILE))
     profile_outbounds.append({
         "tag": "to-exit", "protocol": "vless",
-        "settings": {"vnext": [{"address": (os.environ.get("RW_EXIT_ADDR") or ex["address"]), "port": int(ex["port"]),
-                                "users": [{"id": ex["uuid"], "encryption": "none"}]}]},
+        # Плоский формат: в Xray 26.12.22 «settings.vnext» удалён — профиль с ним не запустится.
+        # Плоский понимает и 26.11.x, так что он безопасен и для ещё не обновлённых нод.
+        "settings": {"address": (os.environ.get("RW_EXIT_ADDR") or ex["address"]), "port": int(ex["port"]),
+                     "id": ex["uuid"], "encryption": "none"},
         "streamSettings": {"network": "xhttp", "security": "reality",
             "realitySettings": {"serverName": ex["sni"], "publicKey": ex["publicKey"],
                                 "shortId": ex["shortId"], "fingerprint": "firefox"},
-            "xhttpSettings": {"path": ex["path"], "mode": "auto"},
+            # мост вход→выход — тоже под «правилом числа соединений»: не больше 2–3
+            "xhttpSettings": {"path": ex["path"], "mode": "auto",
+                              "extra": {"xmux": {"maxConnections": "2-3", "cMaxReuseTimes": 0,
+                                                 "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}}},
             **({"finalmask": FRAG_MASK} if FRAG else {})}})
     # RU — напрямую с входа (российский IP), если включено; остальное — в выход.
     if os.environ.get("RW_ENTRY_RU_DIRECT") == "true":
@@ -2277,9 +2300,15 @@ if ENABLE_GRPC:
     mkhost(T_GRPC, {"remark": remark("Reality gRPC"), "address": NODE_DOMAIN,
         "port": (443 if GRPC_NAME else P_GRPC),
         "sni": GRPC_NAME or SNI, "path": "grpc", "alpn": "h2", "fingerprint": "firefox", "securityLayer": "DEFAULT"})
+# xmux явно: не больше 2–3 TLS-соединений к серверу. У ТСПУ есть «правило числа соединений»
+# (волны ноябрь 2025 и июнь 2026); Xray до v26.7.28 по умолчанию открывал до 6 — клиенты со
+# старым ядром попадали под правило. maxConcurrency при заданном maxConnections должен быть 0.
+XHTTP_XMUX = {"xmux": {"maxConnections": "2-3", "cMaxReuseTimes": 0,
+                       "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}}
 mkhost(T_XHTTP, {"remark": remark("Reality XHTTP"), "address": NODE_DOMAIN,
     "port": (443 if ROUTER else P_XHTTP),
-    "sni": XHTTP_NAME, "path": xhttp_path, "alpn": "h2,http/1.1", "fingerprint": "firefox", "securityLayer": "DEFAULT"})
+    "sni": XHTTP_NAME, "path": xhttp_path, "alpn": "h2,http/1.1", "fingerprint": "firefox", "securityLayer": "DEFAULT",
+    "xhttpExtraParams": dict(XHTTP_XMUX)})
 mkhost(T_HY2, {"remark": remark("Hysteria2"), "address": NODE_DOMAIN, "port": P_HY2,
     "sni": NODE_DOMAIN, "alpn": "h3", "fingerprint": "firefox", "securityLayer": "TLS"})
 if ENABLE_CDN:
@@ -2741,4 +2770,9 @@ if [[ "$ENABLE_CDN" == "true" ]]; then
   printf '  %s╰─%s\n' "$C_YEL" "$C_RST"
 fi
 
+if [[ -n "$KERNEL_WARN" ]]; then
+  echo
+  warn "Ядро: $KERNEL_WARN — CVE-2026-98432 (удалённый root, CVSS 9.8). Обнови и перезагрузи:"
+  echo "    bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/node-update.sh)"
+fi
 printf '\n  %sПолный лог установки: %s%s\n\n' "$C_DIM" "$LOG_FILE" "$C_RST"

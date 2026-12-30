@@ -20,6 +20,29 @@ sudo ./remnawave-node-deploy.sh
 
 Everything from there is interactive — each script asks what it needs, when it needs it, with a short explanation before each question (e.g. "you'll need a DNS A record pointing at this server before this step").
 
+## remnanode-deploy.sh и утилиты обслуживания
+
+Основной установщик ноды — `remnanode-deploy.sh` (обычная нода / выход каскада / вход каскада,
+self-steal Reality XHTTP за SNI-роутером на 443, Hysteria2+salamander, Yandex CDN, WARP).
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/remnanode-deploy.sh)
+```
+
+Утилиты (запускаются на любом сервере с токеном в `/root/.rw_node_token`, ходят в API панели):
+
+| Скрипт | Что делает |
+|---|---|
+| `node-update.sh` | ядро и пакеты (CVE-2026-98432), свежий образ ноды, перезагрузка; не обновит образ, пока в панели остались профили с `vnext` |
+| `setup-auto.sh` | «Автовыбор» (проверка скачиванием 64 КБ), Split RU на хостах, xmux, перевод мостов из `vnext` в плоский формат |
+| `fix-reality-fp.sh` | отпечаток TLS на хостах/мостах (Reality на Xray ≥ 26.9.8 требует X25519MLKEM768) |
+| `node-diag.sh` | прогон сайтов через Xray с конфигом ноды — нода или клиент |
+| `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP, смена WARP-аккаунта |
+| `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
+
+**Порядок обновления (декабрь 2026):** сначала `setup-auto.sh` (один раз, с любого сервера),
+потом `node-update.sh` на каждом сервере — начиная с выходов, затем входы.
+
 ## Repository layout
 
 ```
