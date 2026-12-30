@@ -31,6 +31,67 @@
 # API-токен (Settings -> API Tokens). Админский JWT из логина там даёт 403.
 # Токен кладётся в /root/.rw_node_token (chmod 600) для повторных прогонов.
 set -euo pipefail
+# --- Параметры: флаги и файл /root/.rw.env (одинаково во всех скриптах) -------
+#   --panel-url URL --token TOKEN — адрес панели и API-токен;
+#   --ИМЯ значение (или --ИМЯ=значение) — ответ на любой вопрос скрипта: --node-domain de1.example.com
+#     → NODE_DOMAIN; флаг без значения = 1 (--dry-run → DRY_RUN=1);
+#   --config ФАЙЛ — строки ИМЯ=значение (по умолчанию /root/.rw.env, если он есть).
+#   Приоритет: флаг > переменная окружения > файл. Не заданное — скрипт спросит как раньше.
+declare -gA RW_PRESET=()
+rw_params() {
+  local cfg="${RW_CONFIG:-/root/.rw.env}" _k _v _l _i; local -a _a=("$@")
+  RW_POS=()
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    case "${_a[_i]}" in --config=*) cfg="${_a[_i]#*=}" ;; --config) cfg="${_a[_i+1]:-}" ;; esac
+  done
+  # переменные окружения, заданные до запуска (PANEL_URL=... bash script.sh)
+  while IFS= read -r _k; do
+    [[ "$_k" =~ ^[A-Z][A-Z0-9_]*$ && -n "${!_k:-}" ]] || continue
+    case "$_k" in PATH|HOME|USER|SHELL|TERM|PWD|OLDPWD|LANG|LOGNAME|SHLVL|HOSTNAME|MAIL|LC_*|SSH_*|XDG_*|SUDO_*|DEBIAN_FRONTEND) continue ;; esac
+    RW_PRESET[$_k]="${!_k}"
+  done < <(compgen -e)
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    _k="${_a[_i]}"
+    case "$_k" in
+      -h|--help)
+        echo "Параметры: --panel-url URL --token TOKEN --config ФАЙЛ, а также --ИМЯ значение для любого вопроса"
+        echo "(список имён — в README: https://github.com/qellyka/remnawave-installer#параметры)"; exit 0 ;;
+      --config=*) continue ;;
+      --config) _i=$((_i + 1)); continue ;;
+      --*=*) _v="${_k#*=}"; _k="${_k%%=*}" ;;
+      --*) if (( _i + 1 < ${#_a[@]} )) && [[ "${_a[_i+1]}" != --* ]]; then _v="${_a[_i+1]}"; _i=$((_i + 1)); else _v=1; fi ;;
+      *) RW_POS+=("$_k"); continue ;;
+    esac
+    _k="${_k#--}"; _k="${_k//-/_}"; _k="${_k^^}"
+    case "$_k" in PANEL|URL) _k=PANEL_URL ;; TOKEN|API_KEY) _k=API_TOKEN ;; esac
+    [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "Плохое имя параметра: --${_k}" >&2; exit 2; }
+    RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+  done
+  if [[ -n "$cfg" && -r "$cfg" ]]; then
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+      [[ "$_l" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+      _k="${BASH_REMATCH[2]^^}"; _v="${BASH_REMATCH[3]}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"; _v="${_v%"${_v##*[![:space:]]}"}"
+      [[ "$_v" =~ ^\"(.*)\"$ || "$_v" =~ ^\'(.*)\'$ ]] && _v="${BASH_REMATCH[1]}"
+      [[ -n "${RW_PRESET[$_k]:-}" ]] && continue
+      RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+    done < "$cfg"
+  elif [[ "$cfg" != "/root/.rw.env" ]]; then
+    echo "Файл параметров $cfg не читается" >&2; exit 2
+  fi
+}
+# rw_ask ПЕРЕМЕННАЯ [ИМЯ_ПАРАМЕТРА] — подставить заданный параметр вместо вопроса (один раз:
+# если значение не подошло и скрипт спросит снова — спросит у человека).
+rw_ask() {
+  local _rn="$1" _rk="${2:-$1}" _rs
+  [[ -n "${RW_PRESET[$_rk]+x}" ]] || return 1
+  printf -v "$_rn" '%s' "${RW_PRESET[$_rk]}"; unset 'RW_PRESET[$_rk]'
+  _rs="${!_rn}"; [[ "$_rk" =~ TOKEN|PASS|SECRET|KEY ]] && _rs="***"
+  echo "  ↳ $_rk = $_rs (из параметров)"
+  return 0
+}
+rw_params "$@"; set -- "${RW_POS[@]+"${RW_POS[@]}"}"
+# ------------------------------------------------------------------------------
 export DEBIAN_FRONTEND=noninteractive
 # UTF-8 локаль нужна, чтобы ${#var} считал символы (выравнивание в выводе).
 if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then export LC_ALL=C.UTF-8; fi
@@ -243,7 +304,7 @@ v6_reachable() {  # $1 адрес, $2 порт — TCP-подключение п
 
 read_clean() {  # $1 prompt, $2 varname, $3 charset — чистит артефакты вставки
   local prompt="$1" __var="$2" charset="$3" value
-  read -rp "${Q}$prompt" value
+  { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "${Q}$prompt" value; }
   value="$(echo "$value" | tr -cd "$charset")"
   printf -v "$__var" '%s' "$value"
 }
@@ -261,8 +322,10 @@ PANEL_URL="${PANEL_URL%/}"
 echo ""
 AUTH_CHOICE=""
 API_TOKEN=""; RW_LOGIN=""; RW_PASSWORD=""
-if [[ -s "$TOKEN_FILE" ]]; then
-  read -rp "${Q}Нашёл сохранённый API-токен ($TOKEN_FILE). Использовать его? [Y/n]: " USE_SAVED
+# токен из --token / API_TOKEN / /root/.rw.env — без вопросов про сохранённый и способ входа
+rw_ask API_TOKEN && API_TOKEN="$(printf '%s' "$API_TOKEN" | tr -d '[:space:]')" && AUTH_CHOICE="param"
+if [[ -z "$AUTH_CHOICE" && -s "$TOKEN_FILE" ]]; then
+  { rw_ask USE_SAVED || read -rp "${Q}Нашёл сохранённый API-токен ($TOKEN_FILE). Использовать его? [Y/n]: " USE_SAVED; }
   if ! is_no "$USE_SAVED"; then
     API_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
     AUTH_CHOICE="saved"
@@ -273,13 +336,13 @@ echo "  Авторизация в панели:"
 echo "    1) Готовый API-токен — СОЗДАЙ его в UI: Settings -> API Tokens (рекомендуется)"
 echo "    2) Логин + пароль (скрипт попробует выпустить токен сам — многие панели"
 echo "       это ЗАПРЕЩАЮТ и вернут 403 'must create own API-token')"
-read -rp "${Q}Введите номер [1-2]: " AUTH_CHOICE
+{ rw_ask AUTH_CHOICE || read -rp "${Q}Введите номер [1-2]: " AUTH_CHOICE; }
 if [[ "$AUTH_CHOICE" == "2" ]]; then
-  read -rp "${Q}Логин администратора панели: " RW_LOGIN
-  read -rsp "${Q}Пароль администратора: " RW_PASSWORD; echo
+  { rw_ask RW_LOGIN || read -rp "${Q}Логин администратора панели: " RW_LOGIN; }
+  { rw_ask RW_PASSWORD || read -rsp "${Q}Пароль администратора: " RW_PASSWORD; }; echo
   [[ -n "$RW_LOGIN" && -n "$RW_PASSWORD" ]] || die "Логин и пароль обязательны"
 else
-  read -rp "${Q}API-токен: " API_TOKEN
+  { rw_ask API_TOKEN || read -rp "${Q}API-токен: " API_TOKEN; }
   API_TOKEN="$(echo "$API_TOKEN" | tr -d '[:space:]')"
   [[ -n "$API_TOKEN" ]] || die "Токен пуст"
 fi
@@ -291,7 +354,7 @@ echo "    1) обычная / выходная — клиенты выходят
 echo "       (можно включить мост BRIDGE_IN, чтобы она была выходом каскада)"
 echo "    2) входная нода каскада — клиенты подключаются сюда, RU-сайты идут"
 echo "       напрямую, остальное пересылается на выбранную выходную ноду"
-read -rp "${Q}Роль [1/2, Enter — 1]: " ROLE_ANS
+{ rw_ask ROLE_ANS || read -rp "${Q}Роль [1/2, Enter — 1]: " ROLE_ANS; }
 NODE_ROLE="exit"; [[ "$ROLE_ANS" == "2" ]] && NODE_ROLE="entry"
 
 read_clean "Имя ноды в панели (например DE-1): " NODE_NAME 'A-Za-z0-9 _.-'
@@ -310,7 +373,7 @@ if [[ "$NODE_ROLE" == "exit" ]]; then
   echo "  Мост BRIDGE_IN — делает эту ноду ВЫХОДОМ каскада: к ней будут"
   echo "  подключаться входные ноды (VLESS+Reality+XHTTP, порт $PORT_BRIDGE)."
   echo "  В подписку он не идёт, доступ — только у сервисного пользователя."
-  read -rp "${Q}Включить BRIDGE_IN? [y/N]: " BRIDGE_ANS
+  { rw_ask BRIDGE_ANS || read -rp "${Q}Включить BRIDGE_IN? [y/N]: " BRIDGE_ANS; }
   if is_yes "$BRIDGE_ANS"; then
     ENABLE_BRIDGE=true
   fi
@@ -335,7 +398,7 @@ echo "    1) весь трафик через WARP"
 echo "    2) только выбранные сервисы (ИИ, стриминг) — остальное напрямую"
 WARP_ANS=0
 if [[ "$NODE_ROLE" == "exit" ]]; then
-  read -rp "${Q}WARP [0/1/2, Enter — 0]: " WARP_ANS
+  { rw_ask WARP_ANS || read -rp "${Q}WARP [0/1/2, Enter — 0]: " WARP_ANS; }
 else
   echo "  (для входной ноды WARP не нужен — он включается на выходной)"
 fi
@@ -353,7 +416,7 @@ if [[ "$WARP_MODE" != "off" ]]; then
 fi
 if [[ "$WARP_MODE" == "selected" ]]; then
   echo "  Домены через WARP (с поддоменами). По умолчанию: ИИ-сервисы, Netflix, Spotify."
-  read -rp "${Q}Свой список через запятую (Enter — по умолчанию): " WARP_DOMAINS
+  { rw_ask WARP_DOMAINS || read -rp "${Q}Свой список через запятую (Enter — по умолчанию): " WARP_DOMAINS; }
   WARP_DOMAINS="$(echo "${WARP_DOMAINS:-$WARP_DOMAINS_DEFAULT}" | tr -d '[:space:]')"
 fi
 
@@ -369,7 +432,7 @@ if [[ "$NODE_ROLE" == "entry" ]]; then
   echo "  ${C_YEL}Входная нода:${C_RST} при «белых списках» на мобильном свой домен может не"
   echo "  пройти фильтр по SNI — для входа в РФ надёжнее донор из белого списка (2)."
 fi
-read -rp "${Q}Маскировка [1/2, Enter — $_ss_def]: " SS_ANS
+{ rw_ask SS_ANS || read -rp "${Q}Маскировка [1/2, Enter — $_ss_def]: " SS_ANS; }
 SS_ANS="${SS_ANS:-$_ss_def}"
 SELF_STEAL=false
 if [[ "$SS_ANS" == "1" ]]; then
@@ -384,7 +447,7 @@ echo "    1) включить   2) не ставить — только XHTTP н
 _g_def=2   # по умолчанию не ставим: устаревший транспорт + отдельный порт вне SNI-роутера
 while true; do
   flush_input
-  read -rp "${Q}gRPC [1/2, Enter — $_g_def]: " _g
+  { rw_ask _g GRPC || read -rp "${Q}gRPC [1/2, Enter — $_g_def]: " _g; }
   _g=$(printf '%s' "$_g" | tr -d '[:space:]'); _g="${_g:-$_g_def}"
   [[ "$_g" == "1" || "$_g" == "2" ]] && break
   warn "Введи 1 или 2."
@@ -398,7 +461,7 @@ echo "  (Happ, v2RayTun последних версий); на старых Hyst
 echo "    1) включить salamander   2) без обфускации"
 while true; do
   flush_input
-  read -rp "${Q}Salamander [1/2, Enter — 1]: " _o
+  { rw_ask _o SALAMANDER || read -rp "${Q}Salamander [1/2, Enter — 1]: " _o; }
   _o=$(printf '%s' "$_o" | tr -d '[:space:]'); _o="${_o:-1}"
   [[ "$_o" == "1" || "$_o" == "2" ]] && break
   warn "Введи 1 или 2."
@@ -417,7 +480,7 @@ echo "  Для хостов gRPC/XHTTP и канала вход → выход. 
 echo "    1) включить (рекомендуется)   2) нет"
 while true; do
   flush_input
-  read -rp "${Q}Фрагментация [1/2, Enter — 1]: " _fr
+  { rw_ask _fr FRAGMENT || read -rp "${Q}Фрагментация [1/2, Enter — 1]: " _fr; }
   _fr=$(printf '%s' "$_fr" | tr -d '[:space:]'); _fr="${_fr:-1}"
   [[ "$_fr" == "1" || "$_fr" == "2" ]] && break
   warn "Введи 1 или 2."
@@ -437,7 +500,7 @@ echo "  сайта, остальные порты закрыты. Скорост
 echo "    1) да (рекомендуется)   2) нет — отдельные порты, как раньше"
 while true; do
   flush_input
-  read -rp "${Q}Разводка по SNI [1/2, Enter — 1]: " _rt
+  { rw_ask _rt SNI_ROUTER || read -rp "${Q}Разводка по SNI [1/2, Enter — 1]: " _rt; }
   _rt=$(printf '%s' "$_rt" | tr -d '[:space:]'); _rt="${_rt:-1}"
   [[ "$_rt" == "1" || "$_rt" == "2" ]] && break
   warn "Введи 1 или 2."
@@ -454,7 +517,7 @@ if [[ "$USE_ROUTER" == "true" ]]; then
     echo "    1) случайные имена   2) свои"
     while true; do
       flush_input
-      read -rp "${Q}Поддомены [1/2, Enter — 1]: " _nm
+      { rw_ask _nm SUBDOMAINS || read -rp "${Q}Поддомены [1/2, Enter — 1]: " _nm; }
       _nm=$(printf '%s' "$_nm" | tr -d '[:space:]'); _nm="${_nm:-1}"
       [[ "$_nm" == "1" || "$_nm" == "2" ]] && break
       warn "Введи 1 или 2."
@@ -464,7 +527,7 @@ if [[ "$USE_ROUTER" == "true" ]]; then
       while true; do
         lab=""
         if [[ "$_nm" == "2" ]]; then
-          read -rp "${Q}Поддомен для $1 (например static; Enter — случайный): " lab
+          { rw_ask lab || read -rp "${Q}Поддомен для $1 (например static; Enter — случайный): " lab; }
           lab=$(printf '%s' "$lab" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
         fi
         [[ -n "$lab" ]] || lab="$(rand_label)"
@@ -491,7 +554,7 @@ if [[ "$ENABLE_BRIDGE" == "true" && -z "$BRIDGE_SNI" ]]; then
     echo "  Enter — порт закрыт для всех, пока не добавишь IP (команда будет в итоге)."
     echo "  any — открыть всем (не рекомендую: мост виден любому сканеру)."
     while true; do
-      read -rp "${Q}IP входных нод: " BRIDGE_PEERS
+      { rw_ask BRIDGE_PEERS || read -rp "${Q}IP входных нод: " BRIDGE_PEERS; }
       BRIDGE_PEERS="$(printf '%s' "$BRIDGE_PEERS" | tr ',;' '  ')"
       if [[ "$(printf '%s' "$BRIDGE_PEERS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" == "any" ]]; then
         BRIDGE_ANY=true; BRIDGE_PEERS=""; break
@@ -531,11 +594,11 @@ elif [[ ${#COUNTRY_CODE} -eq 2 ]]; then
   HOST_PREFIX="${FLAG:+$FLAG }$COUNTRY_CODE |"
   log "Префикс хостов: \"$HOST_PREFIX\""
 else
-  read -rp "${Q}Свой префикс к именам хостов (Enter — без префикса): " HOST_PREFIX
+  { rw_ask HOST_PREFIX || read -rp "${Q}Свой префикс к именам хостов (Enter — без префикса): " HOST_PREFIX; }
 fi
 CDN_HOST_NAME="LTE"
 if [[ "$ENABLE_CDN" == "true" ]]; then
-  read -rp "${Q}Имя CDN-хоста [LTE]: " _cdnn
+  { rw_ask _cdnn CDN_HOST_NAME || read -rp "${Q}Имя CDN-хоста [LTE]: " _cdnn; }
   CDN_HOST_NAME="${_cdnn:-LTE}"
 fi
 
@@ -670,7 +733,7 @@ PANEL_IP=$(dig +short "$PANEL_HOST" A | tail -n1 || true)
 echo "  IP сервера ПАНЕЛИ (с него панель ходит на NODE_PORT $NODE_PORT)."
 echo "  Если панель за Cloudflare/CDN — DNS покажет не тот IP, впиши реальный."
 while true; do
-  read -rp "${Q}IP панели [${PANEL_IP:-не определён}] (Enter — принять, 'any' — открыть всем): " _pip
+  { rw_ask _pip PANEL_IP || read -rp "${Q}IP панели [${PANEL_IP:-не определён}] (Enter — принять, 'any' — открыть всем): " _pip; }
   _pip="$(echo "$_pip" | tr -d '[:space:]')"
   if [[ "$_pip" == "any" ]]; then PANEL_IP=""; break
   elif [[ -z "$_pip" ]]; then break
@@ -874,7 +937,7 @@ if [[ -n "$OLD_NODE" ]]; then
   echo "  Пересоздание удалит старую ноду, её профиль, хосты и служебного юзера моста."
   echo "  Обычные пользователи и их сквады не трогаются."
   flush_input
-  read -rp "${Q}Удалить старую ноду и поставить заново? [y/N]: " _del
+  { rw_ask _del REINSTALL || read -rp "${Q}Удалить старую ноду и поставить заново? [y/N]: " _del; }
   is_yes "$_del" || die "Отменено: нода с этим адресом уже есть в панели."
   python3 "$WORK_DIR/existing.py" delete "$PUBLIC_IP" "$NODE_DOMAIN" || die "Не смог удалить старую ноду — удали её в панели вручную."
   ok "Старая нода «$_on_name» удалена из панели."
@@ -925,13 +988,13 @@ echo "    a) во ВСЕ существующие сквады"
 echo "    n) создать НОВЫЙ сквад"
 echo "    s) пропустить (никуда не добавлять)"
 echo "    или введи номера через пробел (например: 1 3)"
-read -rp "${Q}Выбор [a/n/s/номера]: " SQ_CHOICE
+{ rw_ask SQ_CHOICE || read -rp "${Q}Выбор [a/n/s/номера]: " SQ_CHOICE; }
 case "$SQ_CHOICE" in
   a|A|"") SQUAD_MODE="ALL" ;;
   s|S) SQUAD_MODE="NONE" ;;
   n|N)
     SQUAD_MODE="NEW"
-    read -rp "${Q}Имя нового сквада: " NEW_SQUAD_NAME
+    { rw_ask NEW_SQUAD_NAME || read -rp "${Q}Имя нового сквада: " NEW_SQUAD_NAME; }
     NEW_SQUAD_NAME="$(echo "$NEW_SQUAD_NAME" | sed -E 's/^ +| +$//g')"
     [[ -n "$NEW_SQUAD_NAME" ]] || { warn "Пустое имя — добавлю во все сквады."; SQUAD_MODE="ALL"; }
     ;;
@@ -1018,7 +1081,7 @@ EXITSEOF
   done <<< "$EXITS_LIST"
   EXITS_N=$(grep -c . <<< "$EXITS_LIST")
   while true; do
-    read -rp "${Q}Номер выходной ноды [1]: " EXIT_NUM
+    { rw_ask EXIT_NUM || read -rp "${Q}Номер выходной ноды [1]: " EXIT_NUM; }
     EXIT_NUM="${EXIT_NUM:-1}"
     [[ "$EXIT_NUM" =~ ^[0-9]+$ ]] && (( EXIT_NUM >= 1 && EXIT_NUM <= EXITS_N )) && break
     warn "Введи число от 1 до $EXITS_N."
@@ -1053,7 +1116,7 @@ PICKEOF
   echo "    3) всё через выход ($EXIT_CC)"
   while true; do
     flush_input
-    read -rp "${Q}Выбор [1/2/3, Enter — $_def]: " _rd
+    { rw_ask _rd RU_SITES || read -rp "${Q}Выбор [1/2/3, Enter — $_def]: " _rd; }
     _rd=$(printf '%s' "$_rd" | tr -d '[:space:]'); _rd="${_rd:-$_def}"
     [[ "$_rd" == "1" || "$_rd" == "2" || "$_rd" == "3" ]] && break
     warn "Введи 1, 2 или 3."
@@ -1154,7 +1217,7 @@ GEOEOF
   ENTRY_EXTRA_LABELS=""
   while true; do
     flush_input
-    read -rp "${Q}Сервис или домен (Enter — готово): " _q
+    { rw_ask _q || read -rp "${Q}Сервис или домен (Enter — готово): " _q; }
     _q=$(printf '%s' "$_q" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     [[ -z "$_q" ]] && break
     # Домен — добавляем как есть
@@ -1191,7 +1254,7 @@ GEOEOF
       IFS='|' read -r _m _name _cnt _sample <<< "${_rows[$i]}"
       printf "    %s) %-26s %s%5s доменов · %s%s\n" "$((i + 1))" "$_name" "$C_DIM" "$_cnt" "$_sample" "$C_RST"
     done
-    read -rp "${Q}Номера через пробел (a — все, Enter — пропустить): " _pick
+    { rw_ask _pick || read -rp "${Q}Номера через пробел (a — все, Enter — пропустить): " _pick; }
     _pick=$(printf '%s' "$_pick" | tr ',' ' ')
     [[ -z "${_pick// /}" ]] && continue
     [[ "$_pick" =~ ^[[:space:]]*[aAаА][[:space:]]*$ ]] && _pick=$(seq 1 "${#_rows[@]}" | tr '\n' ' ')
@@ -1235,7 +1298,7 @@ GEOEOF
   echo "    2) не трогать"
   while true; do
     flush_input
-    read -rp "${Q}Выбор [1/2, Enter — 1]: " _tp
+    { rw_ask _tp GOV_DIRECT || read -rp "${Q}Выбор [1/2, Enter — 1]: " _tp; }
     _tp=$(printf '%s' "$_tp" | tr -d '[:space:]'); _tp="${_tp:-1}"
     [[ "$_tp" == "1" || "$_tp" == "2" ]] && break
     warn "Введи 1 или 2."
@@ -1250,7 +1313,7 @@ GEOEOF
   echo "    2) IPv6 — у части операторов международный IPv6 режут мягче; нужен IPv6 на обоих серверах"
   while true; do
     flush_input
-    read -rp "${Q}Канал [1/2, Enter — 1]: " _v
+    { rw_ask _v BRIDGE_CHANNEL || read -rp "${Q}Канал [1/2, Enter — 1]: " _v; }
     _v=$(printf '%s' "$_v" | tr -d '[:space:]'); _v="${_v:-1}"
     [[ "$_v" == "1" || "$_v" == "2" ]] && break
     warn "Введи 1 или 2."
@@ -1263,7 +1326,7 @@ GEOEOF
     [[ -n "$_cand" ]] && log "AAAA для $EXIT_SNI: $_cand"
     echo "  IPv6-адрес выхода $EXIT_NAME показан в итоге его установки (или: ip -6 addr на выходе)."
     while true; do
-      read -rp "${Q}IPv6 выхода ${_cand:+[$_cand] }(Enter — принять, 0 — вернуться на IPv4): " _a
+      { rw_ask _a EXIT_IPV6 || read -rp "${Q}IPv6 выхода ${_cand:+[$_cand] }(Enter — принять, 0 — вернуться на IPv4): " _a; }
       _a=$(printf '%s' "$_a" | tr -d '[:space:]')
       [[ "$_a" == "0" ]] && { warn "Канал остаётся на IPv4."; break; }
       [[ -z "$_a" ]] && _a="$_cand"
@@ -1756,7 +1819,7 @@ if [[ "$WARP_MODE" != "off" ]]; then
     [[ -n "$WARP_FALLBACK_EP" ]] && echo "    3) включить WARP как есть — выход ${WARP_FALLBACK_INFO%% *} (${WARP_FALLBACK_INFO#* })"
     echo "    0) продолжить без WARP"
     flush_input
-    read -rp "${Q}Выбор [1/2/3/0, Enter — 1]: " _wa
+    { rw_ask _wa WARP_RETRY || read -rp "${Q}Выбор [1/2/3/0, Enter — 1]: " _wa; }
     _wa=$(printf '%s' "$_wa" | tr -dc '0-9')
     case "${_wa:-1}" in
       1) log "Проверяю эндпоинты заново..."; warp_scan ;;
@@ -2453,7 +2516,7 @@ if [[ -z "$SECRET_KEY" ]]; then
   warn "Панель не отдала ключ через /api/keygen (зависит от версии)."
   echo "  Возьми его в панели: любая нода -> 'Copy docker-compose.yml' (значение SECRET_KEY),"
   echo "  либо страница генерации ключа. Он одинаков для всех нод этой панели."
-  read -rp "${Q}SECRET_KEY: " SECRET_KEY
+  { rw_ask SECRET_KEY || read -rp "${Q}SECRET_KEY: " SECRET_KEY; }
   SECRET_KEY="$(echo "$SECRET_KEY" | tr -d '[:space:]\"')"
   [[ -n "$SECRET_KEY" ]] || die "Без SECRET_KEY нода не подключится."
 fi
@@ -2535,10 +2598,10 @@ if [[ "$FW_KIND" == "none" ]] && command -v nft >/dev/null 2>&1; then
   warn "Фаервол не найден — сейчас открыты ВСЕ порты сервера."
   echo "  Могу включить базовый nftables: входящее закрыто, кроме SSH ($SSH_PORTS) и портов ноды."
   flush_input
-  read -rp "${Q}Включить базовый фаервол? [Y/n]: " _fw
+  { rw_ask _fw FIREWALL || read -rp "${Q}Включить базовый фаервол? [Y/n]: " _fw; }
   if is_no "$_fw"; then
     warn "Без фаервола порт ноды $NODE_PORT и SSH открыты всему интернету, а порт моста нельзя ограничить по IP."
-    read -rp "${Q}Точно оставить сервер без фаервола? [y/N]: " _fw2
+    { rw_ask _fw2 NO_FIREWALL_CONFIRM || read -rp "${Q}Точно оставить сервер без фаервола? [y/N]: " _fw2; }
     if is_yes "$_fw2"; then _fw="n"; else _fw="y"; fi
   fi
   if ! is_no "$_fw"; then
@@ -2548,7 +2611,7 @@ if [[ "$FW_KIND" == "none" ]] && command -v nft >/dev/null 2>&1; then
     if [[ -n "$_sship" ]] && is_ip "$_sship"; then
       echo "  SSH сейчас открыт любому. Могу пустить его только с твоего IP ($_sship)."
       echo "  Если IP сменится — зайти можно только через консоль хостера."
-      read -rp "${Q}Ограничить SSH до $_sship? [y/N]: " _sr
+      { rw_ask _sr SSH_RESTRICT || read -rp "${Q}Ограничить SSH до $_sship? [y/N]: " _sr; }
       if is_yes "$_sr"; then
         if [[ "$_sship" == *:* ]]; then SSH_RULE="ip6 saddr $_sship tcp dport { $SSH_PORTS } accept comment \"ssh\""
         else SSH_RULE="ip saddr $_sship tcp dport { $SSH_PORTS } accept comment \"ssh\""; fi

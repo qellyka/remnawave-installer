@@ -19,6 +19,67 @@
 # write-ups. Anything not covered clearly by those sources is left out rather
 # than guessed.
 set -euo pipefail
+# --- Параметры: флаги и файл /root/.rw.env (одинаково во всех скриптах) -------
+#   --panel-url URL --token TOKEN — адрес панели и API-токен;
+#   --ИМЯ значение (или --ИМЯ=значение) — ответ на любой вопрос скрипта: --node-domain de1.example.com
+#     → NODE_DOMAIN; флаг без значения = 1 (--dry-run → DRY_RUN=1);
+#   --config ФАЙЛ — строки ИМЯ=значение (по умолчанию /root/.rw.env, если он есть).
+#   Приоритет: флаг > переменная окружения > файл. Не заданное — скрипт спросит как раньше.
+declare -gA RW_PRESET=()
+rw_params() {
+  local cfg="${RW_CONFIG:-/root/.rw.env}" _k _v _l _i; local -a _a=("$@")
+  RW_POS=()
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    case "${_a[_i]}" in --config=*) cfg="${_a[_i]#*=}" ;; --config) cfg="${_a[_i+1]:-}" ;; esac
+  done
+  # переменные окружения, заданные до запуска (PANEL_URL=... bash script.sh)
+  while IFS= read -r _k; do
+    [[ "$_k" =~ ^[A-Z][A-Z0-9_]*$ && -n "${!_k:-}" ]] || continue
+    case "$_k" in PATH|HOME|USER|SHELL|TERM|PWD|OLDPWD|LANG|LOGNAME|SHLVL|HOSTNAME|MAIL|LC_*|SSH_*|XDG_*|SUDO_*|DEBIAN_FRONTEND) continue ;; esac
+    RW_PRESET[$_k]="${!_k}"
+  done < <(compgen -e)
+  for ((_i = 0; _i < ${#_a[@]}; _i++)); do
+    _k="${_a[_i]}"
+    case "$_k" in
+      -h|--help)
+        echo "Параметры: --panel-url URL --token TOKEN --config ФАЙЛ, а также --ИМЯ значение для любого вопроса"
+        echo "(список имён — в README: https://github.com/qellyka/remnawave-installer#параметры)"; exit 0 ;;
+      --config=*) continue ;;
+      --config) _i=$((_i + 1)); continue ;;
+      --*=*) _v="${_k#*=}"; _k="${_k%%=*}" ;;
+      --*) if (( _i + 1 < ${#_a[@]} )) && [[ "${_a[_i+1]}" != --* ]]; then _v="${_a[_i+1]}"; _i=$((_i + 1)); else _v=1; fi ;;
+      *) RW_POS+=("$_k"); continue ;;
+    esac
+    _k="${_k#--}"; _k="${_k//-/_}"; _k="${_k^^}"
+    case "$_k" in PANEL|URL) _k=PANEL_URL ;; TOKEN|API_KEY) _k=API_TOKEN ;; esac
+    [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "Плохое имя параметра: --${_k}" >&2; exit 2; }
+    RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+  done
+  if [[ -n "$cfg" && -r "$cfg" ]]; then
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+      [[ "$_l" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+      _k="${BASH_REMATCH[2]^^}"; _v="${BASH_REMATCH[3]}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"; _v="${_v%"${_v##*[![:space:]]}"}"
+      [[ "$_v" =~ ^\"(.*)\"$ || "$_v" =~ ^\'(.*)\'$ ]] && _v="${BASH_REMATCH[1]}"
+      [[ -n "${RW_PRESET[$_k]:-}" ]] && continue
+      RW_PRESET[$_k]="$_v"; declare -gx "$_k=$_v"
+    done < "$cfg"
+  elif [[ "$cfg" != "/root/.rw.env" ]]; then
+    echo "Файл параметров $cfg не читается" >&2; exit 2
+  fi
+}
+# rw_ask ПЕРЕМЕННАЯ [ИМЯ_ПАРАМЕТРА] — подставить заданный параметр вместо вопроса (один раз:
+# если значение не подошло и скрипт спросит снова — спросит у человека).
+rw_ask() {
+  local _rn="$1" _rk="${2:-$1}" _rs
+  [[ -n "${RW_PRESET[$_rk]+x}" ]] || return 1
+  printf -v "$_rn" '%s' "${RW_PRESET[$_rk]}"; unset 'RW_PRESET[$_rk]'
+  _rs="${!_rn}"; [[ "$_rk" =~ TOKEN|PASS|SECRET|KEY ]] && _rs="***"
+  echo "  ↳ $_rk = $_rs (из параметров)"
+  return 0
+}
+rw_params "$@"; set -- "${RW_POS[@]+"${RW_POS[@]}"}"
+# ------------------------------------------------------------------------------
 export DEBIAN_FRONTEND=noninteractive
 
 log()  { echo -e "\033[1;32m[INFO]\033[0m $1"; }
@@ -48,7 +109,7 @@ wait_for_apt_lock() {
 
 read_panel_url() {
   local prompt="$1" __resultvar="$2" value
-  read -rp "$prompt" value
+  { rw_ask value "${__resultvar:-${__var:-}}" || read -rp "$prompt" value; }
   [[ "$value" =~ ^https?:// ]] || value="https://$value"
   printf -v "$__resultvar" '%s' "$value"
 }
@@ -57,7 +118,7 @@ echo "==================================================="
 echo "  Remnawave — seed shared inbounds (Reality x3) — by qellyka"
 echo "==================================================="
 read_panel_url "URL панели (panel.example.com или https://panel.example.com): " PANEL_URL
-read -rp "API-токен (Settings -> API Tokens в панели): " API_TOKEN
+{ rw_ask API_TOKEN || read -rp "API-токен (Settings -> API Tokens в панели): " API_TOKEN; }
 [[ -n "$API_TOKEN" ]] || die "Токен обязателен"
 
 wait_for_apt_lock
