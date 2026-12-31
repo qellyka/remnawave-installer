@@ -722,6 +722,14 @@ apt_run "Ставлю зависимости (python3, openssl, nftables...)" \
   apt-get install -y -q curl python3 openssl dnsutils ca-certificates gnupg unzip tar nftables iproute2 \
   || die "apt-get не смог поставить зависимости"
 
+# BBR: на длинных каналах с потерями (вход → выход, США) TCP держит скорость заметно лучше,
+# чем cubic. На пинг не влияет. Не вышло (старое ядро, контейнер) — просто остаёмся на cubic.
+modprobe tcp_bbr 2>/dev/null || true
+if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  printf '%s\n' 'net.core.default_qdisc = fq' 'net.ipv4.tcp_congestion_control = bbr' > /etc/sysctl.d/99-bbr.conf
+  sysctl -q -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 && ok "BBR включён." || warn "BBR не включился — остаётся $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)."
+fi
+
 # CVE-2026-98432 (дек. 2026): удалённый root через рукопожатие IPv4 TCP в ядре Linux,
 # CVSS 9.8; отключение MPTCP НЕ лечит — нужно новое ядро и перезагрузка.
 KERNEL_WARN=""
