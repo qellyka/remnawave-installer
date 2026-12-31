@@ -293,6 +293,7 @@ flush_input() {
   return 0
 }
 
+is_peer() { local a="${1%%/*}" n=""; [[ "$1" == */* ]] && { n="${1#*/}"; [[ "$n" =~ ^[0-9]{1,3}$ ]] || return 1; }; is_ip "$a"; }  # IP или подсеть
 is_ip() {  # IPv4 или IPv6 (грубая, но достаточная проверка)
   [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$1" =~ ^[0-9A-Fa-f:]+:[0-9A-Fa-f:.]*$ ]]
 }
@@ -367,6 +368,7 @@ read_clean "Домен ноды (например de1.example.com): " NODE_DOMAI
 
 hr
 ENABLE_BRIDGE=false
+CASCADE_ONLY=false   # выход только для входов каскада: без прямых хостов и клиентских портов
 BRIDGE_PEERS=""
 BRIDGE_ANY=false
 if [[ "$NODE_ROLE" == "exit" ]]; then
@@ -376,6 +378,25 @@ if [[ "$NODE_ROLE" == "exit" ]]; then
   { rw_ask BRIDGE_ANS || read -rp "${Q}Включить BRIDGE_IN? [y/N]: " BRIDGE_ANS; }
   if is_yes "$BRIDGE_ANS"; then
     ENABLE_BRIDGE=true
+    hr
+    echo "  Кто будет подключаться к этой ноде?"
+    echo "    1) только входы каскада — прямых хостов нет, мост виден лишь твоим входам."
+    echo "       Второй IP не нужен: адрес выхода могут забанить, на каскад это не влияет"
+    echo "    2) входы каскада И клиенты напрямую — запасной путь на случай, если входы лягут"
+    while true; do
+      flush_input
+      { rw_ask _dh EXIT_ROLE || read -rp "${Q}Выбор [1/2, Enter — 1]: " _dh; }
+      _dh=$(printf '%s' "$_dh" | tr -d '[:space:]'); _dh="${_dh:-1}"
+      [[ "$_dh" == "1" || "$_dh" == "2" ]] && break
+      warn "Введи 1 или 2."
+    done
+    if [[ "$_dh" == "1" ]]; then
+      CASCADE_ONLY=true
+      # Клиентских транспортов нет — ответы на вопросы о них подставляем сами.
+      RW_PRESET[CDN_PUBLIC_DOMAIN]=""; RW_PRESET[EXIT_MODE]=3; RW_PRESET[SS_ANS]=1; RW_PRESET[GRPC]=2
+      RW_PRESET[SALAMANDER]=2; RW_PRESET[FRAGMENT]=2; RW_PRESET[SNI_ROUTER]=1; RW_PRESET[SQ_CHOICE]=s
+      ok "Только каскад: вопросы о клиентских подключениях пропускаю."
+    fi
   fi
 fi
 
@@ -434,7 +455,8 @@ if [[ "$NODE_ROLE" == "exit" ]]; then
          warn "Нужен публичный IPv4, отличный от основного ($_src4)."; EXIT_IP=""
        done ;;
     2) EXIT_MODE="warp" ;;
-    *) EXIT_MODE="same"; warn "Выход с адреса подключения: прямые хосты этой ноды долго не проживут." ;;
+    *) EXIT_MODE="same"
+       [[ "$CASCADE_ONLY" == "true" ]] || warn "Выход с адреса подключения: прямые хосты этой ноды долго не проживут." ;;
   esac
 fi
 
@@ -597,18 +619,21 @@ if [[ "$USE_ROUTER" == "true" ]]; then
   fi
 fi
 
-# Мост на своём порту (без роутера или с донором) — ограничиваем по IP входных нод.
-if [[ "$ENABLE_BRIDGE" == "true" && -z "$BRIDGE_SNI" ]]; then
-    echo "  IP входных нод, которым разрешён порт $PORT_BRIDGE (через пробел)."
-    echo "  Enter — порт закрыт для всех, пока не добавишь IP (команда будет в итоге)."
-    echo "  any — открыть всем (не рекомендую: мост виден любому сканеру)."
+# Мост отвечает только входам: по IP, и на своём порту, и за SNI-роутером
+# (там чужой, даже угадав имя моста, попадёт на сайт-заглушку).
+if [[ "$ENABLE_BRIDGE" == "true" ]]; then
+    hr
+    echo "  IP входных нод, которым доступен мост, через пробел — IPv4 и IPv6 каждого входа."
+    echo "  Для IPv6 хватит любого адреса сервера: разрешу всю его /64."
+    echo "  Enter — пока никому (команда, чтобы добавить вход, будет в итоге)."
+    echo "  any — всем (не рекомендую)."
     while true; do
       { rw_ask BRIDGE_PEERS || read -rp "${Q}IP входных нод: " BRIDGE_PEERS; }
       BRIDGE_PEERS="$(printf '%s' "$BRIDGE_PEERS" | tr ',;' '  ')"
       if [[ "$(printf '%s' "$BRIDGE_PEERS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" == "any" ]]; then
         BRIDGE_ANY=true; BRIDGE_PEERS=""; break
       fi
-      _bad=""; for ip in $BRIDGE_PEERS; do is_ip "$ip" || _bad="$ip"; done
+      _bad=""; for ip in $BRIDGE_PEERS; do is_peer "$ip" || _bad="$ip"; done
       [[ -z "$_bad" ]] && break
       warn "«$_bad» — не IP-адрес. Введи IP через пробел, any или Enter."
     done
@@ -659,18 +684,19 @@ hr
 printf '  %s╭─ Что ставим%s\n' "$C_MAG" "$C_RST"
 case "$NODE_ROLE:$ENABLE_BRIDGE" in
   entry:*)   kv "Роль" "входная нода каскада (выход выберешь после авторизации)" ;;
-  exit:true) kv "Роль" "обычная нода + выход каскада (мост :$PORT_BRIDGE)" ;;
+  exit:true) if [[ "$CASCADE_ONLY" == "true" ]]; then kv "Роль" "выход каскада, без прямых подключений"
+             else kv "Роль" "обычная нода + выход каскада"; fi ;;
   *)         kv "Роль" "обычная нода" ;;
 esac
 kv "Нода" "$NODE_NAME · $NODE_DOMAIN"
 kv "Маскировка" "$([[ "$SELF_STEAL" == "true" ]] && echo "self-steal (Reality XHTTP на 443)" || echo "SNI-донор")"
 kv "gRPC" "$([[ "$ENABLE_GRPC" == "true" ]] && echo "включён (TCP $PORT_REALITY_GRPC)" || echo "не ставим")"
-kv "Hysteria2" "UDP $PORT_HY2, $([[ -n "$HY2_OBFS" ]] && echo "salamander" || echo "без обфускации")"
+[[ "$CASCADE_ONLY" == "true" ]] || kv "Hysteria2" "UDP $PORT_HY2, $([[ -n "$HY2_OBFS" ]] && echo "salamander" || echo "без обфускации")"
 kv "SNI-роутер" "$([[ "$USE_ROUTER" == "true" ]] && echo "HAProxy на 443$([[ ${#ROUTER_NAMES[@]} -gt 0 ]] && echo " · поддомены: ${ROUTER_NAMES[*]}")" || echo "нет — отдельные порты")"
 kv "Фрагментация" "$([[ "$ENABLE_FRAG" == "true" ]] && echo "ClientHello на хостах TCP (Final Mask)" || echo "нет")"
 kv "CDN" "$([[ "$ENABLE_CDN" == "true" ]] && echo "$CDN_PUBLIC_DOMAIN" || echo "нет")"
 kv "WARP" "$WARP_MODE"
-[[ "$NODE_ROLE" == "exit" ]] && kv "Выход в интернет" "$(case "$EXIT_MODE" in second) echo "второй IP $EXIT_IP";; warp) echo "WARP";; *) echo "тот же IP (не рекомендуется)";; esac)"
+[[ "$NODE_ROLE" == "exit" ]] && kv "Выход в интернет" "$(case "$EXIT_MODE" in second) echo "второй IP $EXIT_IP";; warp) echo "WARP";; *) [[ "$CASCADE_ONLY" == "true" ]] && echo "IPv4 этого сервера" || echo "тот же IP (не рекомендуется)";; esac)"
 [[ -n "$HOST_PREFIX" ]] && kv "Хосты" "$HOST_PREFIX …"
 printf '  %s╰─%s\n' "$C_MAG" "$C_RST"
 echo "  Проверь перед стартом:"
@@ -1320,8 +1346,16 @@ GEOEOF
   fi
 
   hr
-  echo "  Сервисы напрямую с входа ($ENTRY_CC) — например YouTube: на российском IP"
-  echo "  он без рекламы. Вводи название (youtube, twitch, discord, steam...) — найду"
+  YT_ZAPRET=false
+  if [[ "$ENTRY_CC" == "RU" ]]; then
+    echo "  YouTube прямо с этого входа через zapret — без рекламы. Если zapret перестанет"
+    echo "  справляться, YouTube сам перейдёт на выход ($EXIT_CC) и сам вернётся."
+    { rw_ask _yz YT_ZAPRET || read -rp "${Q}Включить? [Y/n]: " _yz; }
+    is_no "$_yz" || YT_ZAPRET=true
+    hr
+  fi
+  echo "  Другие сервисы напрямую с входа ($ENTRY_CC)."
+  echo "  Вводи название (twitch, discord, steam...) — найду"
   echo "  его в geo-файлах ноды; или домен (example.com). Enter — закончить."
   ENTRY_EXTRA_LABELS=""
   while true; do
@@ -1669,6 +1703,39 @@ step "SNI-роутер на 443"
 # и пересылает поток на loopback-порт нужного транспорта Xray. Всё остальное —
 # имя ноды, неизвестные имена, подключения без SNI — уходит на сайт-заглушку (Caddy).
 # ---------------------------------------------------------------------------
+PEERS_FILE="$NODE_DIR/bridge-peers"
+if [[ "$ENABLE_BRIDGE" == "true" ]]; then
+  mkdir -p "$NODE_DIR"
+  # Список входов: rw-bridge-peers add|del IP — правит файл и сразу применяет.
+  cat > /usr/local/bin/rw-bridge-peers <<EOF
+#!/usr/bin/env bash
+# Каким входам каскада доступен мост: rw-bridge-peers [list | add IP... | del IP...]
+set -u; F="$PEERS_FILE"; touch "\$F"
+c="\${1:-list}"; [[ \$# -gt 0 ]] && shift
+if [[ "\$c" == list ]]; then cat "\$F"; exit 0; fi
+[[ "\$c" == add || "\$c" == del ]] || { echo "rw-bridge-peers [list | add IP... | del IP...]"; exit 1; }
+python3 - "\$F" "\$c" "\$@" <<'PY' || exit 1
+import ipaddress, sys
+f, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+def norm(a):
+    if ":" in a and "/" not in a: a += "/64"   # исходящий IPv6 входа может быть любым из его /64
+    n = ipaddress.ip_network(a, strict=False)
+    return str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n)
+cur = [l.strip() for l in open(f) if l.strip()]
+try: new = [norm(a) for a in args]
+except ValueError as e: sys.exit(f"Не IP-адрес: {e}")
+cur = [x for x in cur if x not in new] + (new if cmd == "add" else [])
+open(f, "w").write("".join(x + "\\n" for x in cur))
+PY
+[[ -x /usr/local/bin/rw-node-firewall.sh ]] && /usr/local/bin/rw-node-firewall.sh
+if grep -q "\$F" /etc/haproxy/haproxy.cfg 2>/dev/null && systemctl is-active --quiet haproxy; then systemctl reload haproxy; fi
+echo "Мост доступен: \$(paste -sd' ' "\$F")"
+EOF
+  chmod +x /usr/local/bin/rw-bridge-peers
+  : > "$PEERS_FILE"
+  # shellcheck disable=SC2086
+  [[ -n "${BRIDGE_PEERS// /}" ]] && { /usr/local/bin/rw-bridge-peers add $BRIDGE_PEERS >/dev/null || warn "Не записал список входов — добавь позже: rw-bridge-peers add IP"; }
+fi
 if [[ "$USE_ROUTER" != "true" ]]; then
   log "Разводка по SNI не используется — транспорты на своих портах."
 else
@@ -1682,12 +1749,14 @@ else
   fi
   HAP_ACL="\tuse_backend bk_xhttp if { req_ssl_sni -i $XHTTP_SNI }"
   HAP_BACKENDS="backend bk_xhttp\n\tserver xhttp 127.0.0.1:$PORT_RT_XHTTP\n"
+  [[ "$CASCADE_ONLY" == "true" ]] && { HAP_ACL=""; HAP_BACKENDS=""; }   # клиентского XHTTP нет: свой домен — просто сайт
   if [[ -n "$GRPC_SNI" ]]; then
     HAP_ACL="$HAP_ACL\n\tuse_backend bk_grpc if { req_ssl_sni -i $GRPC_SNI }"
     HAP_BACKENDS="$HAP_BACKENDS\nbackend bk_grpc\n\tserver grpc 127.0.0.1:$PORT_RT_GRPC\n"
   fi
   if [[ -n "$BRIDGE_SNI" ]]; then
-    HAP_ACL="$HAP_ACL\n\tuse_backend bk_bridge if { req_ssl_sni -i $BRIDGE_SNI }"
+    _src=""; [[ "$BRIDGE_ANY" == "true" ]] || _src=" { src -f $PEERS_FILE }"   # не из списка — на заглушку
+    HAP_ACL="$HAP_ACL\n\tuse_backend bk_bridge if { req_ssl_sni -i $BRIDGE_SNI }$_src"
     HAP_BACKENDS="$HAP_BACKENDS\nbackend bk_bridge\n\tserver bridge 127.0.0.1:$PORT_RT_BRIDGE\n"
   fi
   HAP_BIND6=""; [[ "$HAS_V6" == "true" ]] && HAP_BIND6="\tbind :::443 v6only"
@@ -1710,7 +1779,8 @@ else
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable haproxy >/dev/null 2>&1 || true
   systemctl restart haproxy || die "HAProxy не запустился — journalctl -u haproxy -n 50"
-  ok "HAProxy на 443: $XHTTP_SNI → XHTTP${GRPC_SNI:+, $GRPC_SNI → gRPC}${BRIDGE_SNI:+, $BRIDGE_SNI → мост}; остальное → заглушка."
+  [[ "$CASCADE_ONLY" == "true" ]] && ok "HAProxy на 443: $BRIDGE_SNI → мост (только для входов); остальное → заглушка." \
+    || ok "HAProxy на 443: $XHTTP_SNI → XHTTP${GRPC_SNI:+, $GRPC_SNI → gRPC}${BRIDGE_SNI:+, $BRIDGE_SNI → мост}; остальное → заглушка."
 fi
 
 # ---------------------------------------------------------------------------
@@ -2031,6 +2101,7 @@ NODE_PORT = int(os.environ["RW_NODE_PORT"])
 HOST_PREFIX = os.environ.get("RW_HOST_PREFIX", "").strip()
 ENABLE_CDN = os.environ.get("RW_ENABLE_CDN") == "true"
 ENABLE_BRIDGE = os.environ.get("RW_ENABLE_BRIDGE") == "true"
+CASCADE_ONLY = os.environ.get("RW_CASCADE_ONLY") == "true"   # на ноде активен только мост, хостов нет
 CDN_PUBLIC = os.environ.get("RW_CDN_PUBLIC_DOMAIN", "")
 CDN_PATH = os.environ.get("RW_CDN_PATH", "/uploadfiles/")
 P_GRPC = int(os.environ["RW_PORT_REALITY_GRPC"])
@@ -2302,6 +2373,7 @@ elog(f"      Профиль: {PROFILE_UUID}")
 active_tags = ([T_GRPC] if ENABLE_GRPC else []) + [T_XHTTP, T_HY2]
 if ENABLE_CDN: active_tags.append(T_CDN)
 if ENABLE_BRIDGE: active_tags.append(T_BRIDGE)
+if CASCADE_ONLY: active_tags = [T_BRIDGE]
 active_uuids = [tag_uuid[t] for t in active_tags]
 # В пользовательские сквады мост НЕ добавляем: иначе UUID всех клиентов
 # попадут в bridge-inbound. К мосту имеет доступ только сервисный юзер.
@@ -2499,7 +2571,8 @@ def mkhost(tag, payload):
 # пресет (ios/edge/android/qq/360...), часть из них MLKEM не шлёт — и часть подключений
 # молча отбивается: «работает 1–2 подключения», «то есть, то нет». firefox шлёт MLKEM
 # (Xray ≥ 26.3.27 — Firefox 148) и, в отличие от chrome, не самый массовый отпечаток туннелей.
-if ENABLE_GRPC:
+if CASCADE_ONLY: elog("      Прямые хосты не создаю: нода только для каскада.")
+if ENABLE_GRPC and not CASCADE_ONLY:
     mkhost(T_GRPC, {"remark": remark("Reality gRPC"), "address": NODE_DOMAIN,
         "port": (443 if GRPC_NAME else P_GRPC),
         "sni": GRPC_NAME or SNI, "path": "grpc", "alpn": "h2", "fingerprint": "firefox", "securityLayer": "DEFAULT"})
@@ -2508,11 +2581,11 @@ if ENABLE_GRPC:
 # старым ядром попадали под правило. maxConcurrency при заданном maxConnections должен быть 0.
 XHTTP_XMUX = {"xmux": {"maxConnections": "2-3", "cMaxReuseTimes": 0,
                        "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}}
-mkhost(T_XHTTP, {"remark": remark("Reality XHTTP"), "address": NODE_DOMAIN,
+if not CASCADE_ONLY: mkhost(T_XHTTP, {"remark": remark("Reality XHTTP"), "address": NODE_DOMAIN,
     "port": (443 if ROUTER else P_XHTTP),
     "sni": XHTTP_NAME, "path": xhttp_path, "alpn": "h2,http/1.1", "fingerprint": "firefox", "securityLayer": "DEFAULT",
     "xhttpExtraParams": dict(XHTTP_XMUX)})
-mkhost(T_HY2, {"remark": remark("Hysteria2"), "address": NODE_DOMAIN, "port": P_HY2,
+if not CASCADE_ONLY: mkhost(T_HY2, {"remark": remark("Hysteria2"), "address": NODE_DOMAIN, "port": P_HY2,
     "sni": NODE_DOMAIN, "alpn": "h3", "fingerprint": "firefox", "securityLayer": "TLS"})
 if ENABLE_CDN:
     mkhost(T_CDN, {"remark": remark(os.environ.get("RW_CDN_HOST_NAME") or "LTE"), "address": CDN_PUBLIC, "port": 443,
@@ -2621,7 +2694,7 @@ env RW_RESULT_FILE="$WORK_DIR/result.json" RW_CDN_HOST_NAME="$CDN_HOST_NAME" \
   RW_NODE_PORT="$NODE_PORT" RW_HOST_PREFIX="$HOST_PREFIX" RW_TAG_SUFFIX="$TAG_SUFFIX" \
   RW_SNI_DONOR="$SNI_DONOR" RW_SELF_STEAL="$SELF_STEAL" RW_PORT_SS_LOCAL="$PORT_SS_LOCAL" \
   RW_ROUTER="$USE_ROUTER" RW_XHTTP_SNI="$XHTTP_SNI" RW_GRPC_SNI="$GRPC_SNI" RW_BRIDGE_SNI="$BRIDGE_SNI" \
-  RW_PORT_RT_XHTTP="$PORT_RT_XHTTP" RW_PORT_RT_GRPC="$PORT_RT_GRPC" RW_PORT_RT_BRIDGE="$PORT_RT_BRIDGE" RW_ENABLE_CDN="$ENABLE_CDN" RW_ENABLE_BRIDGE="$ENABLE_BRIDGE" \
+  RW_PORT_RT_XHTTP="$PORT_RT_XHTTP" RW_PORT_RT_GRPC="$PORT_RT_GRPC" RW_PORT_RT_BRIDGE="$PORT_RT_BRIDGE" RW_ENABLE_CDN="$ENABLE_CDN" RW_ENABLE_BRIDGE="$ENABLE_BRIDGE" RW_CASCADE_ONLY="$CASCADE_ONLY" \
   RW_MIN_CLIENT_VER="$MIN_CLIENT_VER" \
   RW_SQUAD_MODE="$SQUAD_MODE" RW_SQUAD_UUIDS="$SQUAD_UUIDS" RW_NEW_SQUAD_NAME="$NEW_SQUAD_NAME" \
   RW_CDN_PUBLIC_DOMAIN="$CDN_PUBLIC_DOMAIN" RW_CDN_PATH="$CDN_PATH" \
@@ -2690,20 +2763,17 @@ step "Фаервол"
 # ---------------------------------------------------------------------------
 # С SNI-роутером публичны только 80 и 443; отдельные порты — лишь у транспортов вне роутера.
 FW_PORTS=(80 443)
-[[ "$USE_ROUTER" != "true" ]] && FW_PORTS+=("$PORT_REALITY_XHTTP")
+[[ "$USE_ROUTER" != "true" && "$CASCADE_ONLY" != "true" ]] && FW_PORTS+=("$PORT_REALITY_XHTTP")
 [[ "$ENABLE_GRPC" == "true" && -z "$GRPC_SNI" ]] && FW_PORTS+=("$PORT_REALITY_GRPC")
 BRIDGE_OWN_PORT=false; [[ "$ENABLE_BRIDGE" == "true" && -z "$BRIDGE_SNI" ]] && BRIDGE_OWN_PORT=true
 FW_TCP="$(printf '%s\n' "${FW_PORTS[@]}" | sort -un | paste -sd, - | sed 's/,/, /g')"
 # IP входных нод хранятся в файле — новый вход добавляется одной строкой
-# без переустановки: echo IP >> $PEERS_FILE && /usr/local/bin/rw-node-firewall.sh
-PEERS_FILE="$NODE_DIR/bridge-peers"
+# без переустановки: rw-bridge-peers add IP
 BRIDGE_RULES=""
 if [[ "$BRIDGE_OWN_PORT" == "true" ]]; then
-  : > "$PEERS_FILE"
-  for ip in $BRIDGE_PEERS; do printf '%s\n' "$ip" >> "$PEERS_FILE"; done
   # Файл пуст — порт моста ЗАКРЫТ (кроме явного any): так мост не виден сканерам.
   BRIDGE_RULES="if [ -s $PEERS_FILE ]; then
-  while read -r ip; do [ -n \"\$ip\" ] && nft insert rule inet filter input ip saddr \"\$ip\" tcp dport $PORT_BRIDGE accept comment \"rw-node-bridge\"; done < $PEERS_FILE"
+  while read -r ip; do [ -n \"\$ip\" ] || continue; f=ip; case \"\$ip\" in *:*) f=ip6 ;; esac; nft insert rule inet filter input \$f saddr \"\$ip\" tcp dport $PORT_BRIDGE accept comment \"rw-node-bridge\"; done < $PEERS_FILE"
   if [[ "$BRIDGE_ANY" == "true" ]]; then
     BRIDGE_RULES="$BRIDGE_RULES
 else
@@ -2790,7 +2860,7 @@ nft list table inet filter >/dev/null 2>&1 || exit 0
 for h in \$(nft -a list chain inet filter input 2>/dev/null | grep 'comment "rw-node' | grep -oE 'handle [0-9]+' | awk '{print \$2}'); do
   nft delete rule inet filter input handle "\$h" 2>/dev/null || true
 done
-nft insert rule inet filter input udp dport $PORT_HY2 accept comment "rw-node"
+$([[ "$CASCADE_ONLY" == "true" ]] || echo "nft insert rule inet filter input udp dport $PORT_HY2 accept comment \"rw-node\"")
 nft insert rule inet filter input tcp dport { $FW_TCP } accept comment "rw-node"
 $NODEPORT_RULE
 $BRIDGE_RULES
@@ -2817,7 +2887,7 @@ EOF
 elif [[ "$FW_KIND" == "ufw" ]]; then
   log "Открываю порты в ufw..."
   for p in $(printf '%s\n' "${FW_PORTS[@]}" | sort -un); do ufw allow "$p"/tcp >/dev/null 2>&1 || true; done
-  ufw allow "$PORT_HY2"/udp >/dev/null 2>&1 || true
+  [[ "$CASCADE_ONLY" == "true" ]] || ufw allow "$PORT_HY2"/udp >/dev/null 2>&1 || true
   if [[ -n "$PANEL_IP" ]]; then ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp >/dev/null 2>&1 || true
   else ufw allow "$NODE_PORT"/tcp >/dev/null 2>&1 || true; fi
   if [[ "$BRIDGE_OWN_PORT" == "true" ]]; then
@@ -2897,7 +2967,8 @@ if [[ "$NODE_ROLE" == "exit" ]]; then
   case "$EXIT_MODE" in
     second) kv "Выход в интернет" "второй IP $EXIT_IP (входящие на него закрыты)" ;;
     warp)   kv "Выход в интернет" "WARP — адрес подключения сайтам не виден" ;;
-    *)      kv "Выход в интернет" "${C_YEL}тот же IP, что и для подключения — не рекомендуется${C_RST}" ;;
+    *)      if [[ "$CASCADE_ONLY" == "true" ]]; then kv "Выход в интернет" "IPv4 этого сервера (клиенты к нему не подключаются)"
+            else kv "Выход в интернет" "${C_YEL}тот же IP, что и для подключения — не рекомендуется${C_RST}"; fi ;;
   esac
 fi
 if [[ "$WARP_MODE" != "off" ]]; then
@@ -2920,14 +2991,14 @@ printf '  %s╰─%s\n' "$C_MAG" "$C_RST"
 printf '\n  %s╭─ Инбаунды%s\n' "$C_MAG" "$C_RST"
 if [[ "$USE_ROUTER" == "true" ]]; then
   kv "SNI-роутер" "HAProxy на TCP 443 (+80 для сертификата)"
-  kv "Reality XHTTP" "SNI $XHTTP_SNI → loopback :$PORT_RT_XHTTP"
+  [[ "$CASCADE_ONLY" == "true" ]] || kv "Reality XHTTP" "SNI $XHTTP_SNI → loopback :$PORT_RT_XHTTP"
   [[ -n "$GRPC_SNI" ]] && kv "Reality gRPC" "SNI $GRPC_SNI → loopback :$PORT_RT_GRPC"
   [[ "$ENABLE_GRPC" == "true" && -z "$GRPC_SNI" ]] && kv "Reality gRPC" "TCP $PORT_REALITY_GRPC (вне роутера)"
 else
   [[ "$ENABLE_GRPC" == "true" ]] && kv "Reality gRPC" "TCP $PORT_REALITY_GRPC"
-  kv "Reality XHTTP" "TCP $PORT_REALITY_XHTTP$([[ "$SELF_STEAL" == "true" ]] && echo "  (self-steal, сайт-заглушка за ним)")"
+  [[ "$CASCADE_ONLY" == "true" ]] || kv "Reality XHTTP" "TCP $PORT_REALITY_XHTTP$([[ "$SELF_STEAL" == "true" ]] && echo "  (self-steal, сайт-заглушка за ним)")"
 fi
-kv "Hysteria2"     "UDP $PORT_HY2$([[ -n "$HY2_OBFS" ]] && echo " · salamander")  (UDP должен быть открыт у хостера)"
+[[ "$CASCADE_ONLY" == "true" ]] || kv "Hysteria2"     "UDP $PORT_HY2$([[ -n "$HY2_OBFS" ]] && echo " · salamander")  (UDP должен быть открыт у хостера)"
 [[ "$ENABLE_CDN" == "true" ]]    && kv "CDN XHTTP" "Yandex CDN → Caddy → 127.0.0.1:$PORT_CDN_LOCAL"
 if [[ "$ENABLE_BRIDGE" == "true" ]]; then
   if [[ -n "$BRIDGE_SNI" ]]; then kv "Мост" "SNI $BRIDGE_SNI → loopback :$PORT_RT_BRIDGE · VLESS+Reality+XHTTP · только сервисный юзер"
@@ -2935,10 +3006,10 @@ if [[ "$ENABLE_BRIDGE" == "true" ]]; then
 fi
 printf '  %s╰─%s\n' "$C_MAG" "$C_RST"
 
-if [[ "$NODE_ROLE" == "entry" && -n "$PUBLIC_IP" && "$EXIT_PORT" != "443" ]]; then
+if [[ "$NODE_ROLE" == "entry" && -n "$PUBLIC_IP" ]]; then
   printf '\n  %s╭─ На выходной ноде (%s)%s\n' "$C_BLU" "$EXIT_NAME" "$C_RST"
-  kv "Если мост закрыт" "порт $PORT_BRIDGE ограничен по IP — разреши этот вход:"
-  kv ""                 "echo $PUBLIC_IP >> /opt/remnanode/bridge-peers && /usr/local/bin/rw-node-firewall.sh"
+  kv "Мост по списку" "если этого входа в списке ещё нет, каскад не заработает — выполни там:"
+  kv ""                "rw-bridge-peers add $PUBLIC_IP${PUBLIC_IP6:+ $PUBLIC_IP6}"
   printf '  %s╰─%s\n' "$C_BLU" "$C_RST"
 fi
 
@@ -2947,16 +3018,12 @@ if [[ "$ENABLE_BRIDGE" == "true" ]]; then
   kv "Дальше" "поставь входную ноду этим же скриптом, роль 2 —"
   kv ""       "она сама найдёт этот выход в панели"
   [[ -n "$PUBLIC_IP6" ]] && kv "IPv6 сервера" "$PUBLIC_IP6 — для канала вход → выход по IPv6 (его же можно прописать в AAAA для ${BRIDGE_SNI:-имени моста})"
-  if [[ -n "$BRIDGE_SNI" ]]; then
-    kv "Порт моста" "отдельного нет: мост на 443, его находит только вход (по имени $BRIDGE_SNI и ключу Reality)"
-  elif [[ -n "$BRIDGE_PEERS" ]]; then kv "Порт моста" "$PORT_BRIDGE открыт только для: $BRIDGE_PEERS"
-  elif [[ "$BRIDGE_ANY" == "true" ]]; then kv "Порт моста" "$PORT_BRIDGE открыт всем (защищён Reality + UUID)"
-  else kv "Порт моста" "$PORT_BRIDGE ЗАКРЫТ — добавь IP входной ноды (команда ниже)"; fi
-  if [[ "$BRIDGE_OWN_PORT" == "true" && "$FW_KIND" == "nft" ]]; then
-    kv "Новый вход" "echo IP >> $PEERS_FILE && /usr/local/bin/rw-node-firewall.sh"
-  elif [[ "$BRIDGE_OWN_PORT" == "true" && "$FW_KIND" == "ufw" ]]; then
-    kv "Новый вход" "ufw allow from IP to any port $PORT_BRIDGE proto tcp"
-  fi
+  if [[ -n "$BRIDGE_SNI" ]]; then kv "Порт моста" "отдельного нет: 443 по имени $BRIDGE_SNI, остальным — сайт-заглушка"
+  else kv "Порт моста" "TCP $PORT_BRIDGE"; fi
+  if [[ "$BRIDGE_ANY" == "true" ]]; then kv "Доступ" "открыт всем (защищён Reality + UUID)"
+  elif [[ -s "$PEERS_FILE" ]]; then kv "Доступ" "только: $(paste -sd' ' "$PEERS_FILE")"
+  else kv "Доступ" "${C_YEL}пока никому — добавь входы командой ниже${C_RST}"; fi
+  kv "Новый вход" "rw-bridge-peers add IPv4 IPv6"
   printf '  %s╰─%s\n' "$C_BLU" "$C_RST"
 fi
 
@@ -2978,6 +3045,13 @@ if [[ "$ENABLE_CDN" == "true" ]]; then
   kv "4. DNS"        "CNAME $CDN_PUBLIC_DOMAIN → cl-xxxxx.edgecdn.ru (из консоли)"
   kv "Путь XHTTP"    "$CDN_PATH"
   printf '  %s╰─%s\n' "$C_YEL" "$C_RST"
+fi
+
+if [[ "${YT_ZAPRET:-false}" == "true" ]]; then
+  printf '\n  %s╭─ YouTube через zapret%s\n' "$C_BLU" "$C_RST"
+  if curl -fsSL --max-time 30 https://raw.githubusercontent.com/qellyka/remnawave-installer/main/youtube-mode.sh -o "$WORK_DIR/youtube-mode.sh" \
+     && PANEL_URL="$PANEL_URL" API_TOKEN="$API_TOKEN" PROFILE_UUID="$PROFILE_UUID" bash "$WORK_DIR/youtube-mode.sh" on; then :
+  else warn "YouTube пока идёт через выход. Повторить: bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/youtube-mode.sh) on"; fi
 fi
 
 if [[ -n "$KERNEL_WARN" ]]; then
