@@ -158,7 +158,8 @@ install_awg() {
 
 # ---------------------------------------------------------------- параметры 3.1
 # Общие для обеих сторон звена (server-side): S1–S4, H1–H4, HeaderProtectionKey, RandomTrailers.
-# ContentPaddingAddition — тоже на обеих. Jc/Jmin/Jmax, I1, тайминги, DisableCookies — у инициатора.
+# ContentPaddingAddition и DisableCookies (сервер под нагрузкой не шлёт cookie-ответ) — на обеих.
+# Jc/Jmin/Jmax, I1, тайминги — у инициатора.
 gen_obf() {  # $1 — префикс переменных
   local p="$1" s jmin
   s=$(rnd 16 32)                                    # одинаковые S1–S4: так советуют при RandomTrailers
@@ -189,6 +190,7 @@ H4 = 4
 HeaderProtectionKey = ${!hpk}
 ContentPaddingAddition = ${!cpa}
 RandomTrailers = on
+DisableCookies = on
 EOF
 }
 obf_initiator() {  # $1 — префикс; блок только для того, кто начинает соединение
@@ -204,7 +206,6 @@ RekeyTimeout = 4-7
 RejectAfterTime = 170-190
 KeepaliveTimeout = 8-12
 MaxHandshakeAttempts = 15-25
-DisableCookies = on
 EOF
 }
 
