@@ -566,7 +566,7 @@ cmd_list() {
 cmd_status() {
   for i in "$UPLINK" "$CLIENTS_IF"; do
     [[ -s "$CONF_DIR/$i.conf" ]] || continue
-    echo "  ${C_B}$i${C_0} ($(get "$STATE_DIR/$i.env" ROLE))"; awg show "$i" 2>/dev/null | sed 's/^/    /' | grep -v 'preshared\|private'
+    echo "  ${C_B}$i${C_0} ($(get "$STATE_DIR/$i.env" ROLE))"; awg show "$i" 2>/dev/null | sed 's/^/    /' | grep -v 'preshared\|private\|header protection key'
   done
   local li; li=$(get "$STATE_DIR/$UPLINK.env" LOCAL_IP)
   [[ -n "$li" ]] && echo "  Через выход сайты видят: $(curl -4 -fsS --max-time 10 --interface "$li" https://api.ipify.org 2>/dev/null || echo "нет ответа")"
