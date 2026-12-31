@@ -16,6 +16,9 @@
 #    • хосты «… | Reality XHTTP» — скрыты (живут только внутри автовыбора),
 #      остальные хосты без шаблона получают «Split RU»;
 #    • хостам привязываются их ноды (у входа каскада — вход и выход);
+#    • YouTube в шаблонах — всегда через VPN (кэши Google в РФ шли мимо);
+#    • --cascade-only FI-01,PL-01 (или all) — выключает прямые хосты этих выходов,
+#      --direct-on FI-01 (или all) — включает обратно; без флагов не трогает;
 #    • создаёт хост «🇪🇺 Автовыбор», если его нет.
 #  Запуск (на любом сервере):
 #     PANEL_URL=panel.example.com bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/main/setup-auto.sh)
@@ -94,7 +97,7 @@ API_TOKEN="${API_TOKEN:-}"
 [[ -n "$API_TOKEN" ]] || { { rw_ask API_TOKEN || read -rsp "API-токен панели: " API_TOKEN; }; echo; API_TOKEN="$(printf '%s' "$API_TOKEN" | tr -d '[:space:]')"; }
 
 RW_PANEL_URL="$PANEL_URL" RW_API_TOKEN="$API_TOKEN" RW_DRY="${DRY_RUN:-0}" \
-RW_KEEP_VIS="${KEEP_XHTTP_VISIBLE:-0}" RW_PROBE_URL="${PROBE_URL:-}" python3 - <<'PYEOF'
+RW_CASC="${CASCADE_ONLY:-}" RW_DIRECT="${DIRECT_ON:-}" RW_KEEP_VIS="${KEEP_XHTTP_VISIBLE:-0}" RW_PROBE_URL="${PROBE_URL:-}" python3 - <<'PYEOF'
 import json, os, sys, urllib.request, urllib.error
 P = os.environ["RW_PANEL_URL"].rstrip("/"); T = os.environ["RW_API_TOKEN"]
 DRY = os.environ["RW_DRY"] == "1"; KEEP_VIS = os.environ["RW_KEEP_VIS"] == "1"
@@ -126,6 +129,8 @@ RU_APPS = [  # маркетплейсы, VK, Яндекс и госсервис�
     "domain:mycdn.me", "domain:yandex.com", "domain:yandex.net", "domain:yastatic.net",
     "domain:okko.tv", "domain:premier.one", "domain:lenta.com", "domain:gosuslugi.com",
     "domain:mos.ru", "domain:nalog.gov.ru"]
+YT = ["domain:" + d for d in ("youtube.com", "youtu.be", "yt.be", "ytimg.com", "googlevideo.com", "ggpht.com",
+      "youtube-nocookie.com", "youtubekids.com", "youtubei.googleapis.com", "youtube.googleapis.com")]
 tl = api("GET", "/api/subscription-templates")["templates"]
 byname = {t["name"]: t["uuid"] for t in tl if t["templateType"] == "XRAY_JSON"}
 AUTO, SPLIT = byname.get("auto"), byname.get("Split RU")
@@ -144,6 +149,13 @@ for name in ("auto", "Split RU", "Cascade RU"):
             extra = BANK + [d for d in RU_APPS if not (d.endswith(".ru") and "domain:ru" in r["domain"])]
             r["domain"] += [d for d in extra if d not in r["domain"]]
             break
+    # YouTube — всегда через VPN: у кэшей Google в сетях провайдеров РФ адреса российские,
+    # и по правилу geoip:ru видео уходило мимо VPN.
+    rs = j["routing"].get("rules", [])
+    fin = next((r for r in reversed(rs) if r.get("network") == "tcp,udp" and not r.get("domain")), None)
+    ru = next((k for k, r in enumerate(rs) if "geoip:ru" in (r.get("ip") or []) or "domain:ru" in (r.get("domain") or [])), None)
+    if fin and ru is not None and not any("domain:googlevideo.com" in (r.get("domain") or []) for r in rs[:ru]):
+        rs.insert(ru, {"domain": YT, **{k: fin[k] for k in ("outboundTag", "balancerTag") if k in fin}})
     if name == "auto":
         # observatory закрывает ответ, не читая тело; burstObservatory c GET читает целиком
         sel = (j.get("observatory") or {}).get("subjectSelector") or ["auto"]
@@ -211,6 +223,21 @@ for h in hosts or []:
     if w and sorted(w) != sorted(h.get("nodes") or []):
         write("PATCH", "/api/hosts", {"uuid": h["uuid"], "nodes": w},
               f"«{h.get('remark')}» -> ноды: {', '.join(names.get(x, x) for x in w)}")
+# --cascade-only all | "FI-01,PL-01" — выключить прямые хосты этих выходов; --direct-on … — включить обратно
+def pick(v): return None if v in ("", "0") else ("all" if v.lower() in ("1", "all") else {x.strip().lower() for x in v.split(",")})
+off, on = pick(os.environ["RW_CASC"]), pick(os.environ["RW_DIRECT"])
+known = {str(v).lower() for v in names.values()}
+for v in (off, on):
+    if isinstance(v, set) and v - known: sys.exit(f"Нет таких нод: {', '.join(sorted(v - known))}. Есть: {', '.join(sorted(map(str, names.values())))}")
+exits = {n for ns in bridge_path.values() for n in ns}
+for h in hosts or []:
+    own = on_prof.get((h.get("inbound") or {}).get("configProfileUuid"), [])
+    if not own or not set(own) <= exits: continue        # не прямой хост выхода
+    nm = {str(names[x]).lower() for x in own}
+    hit = lambda v: v == "all" or (v and nm & v)
+    want = True if hit(off) else False if hit(on) else None
+    if want is not None and bool(h.get("isDisabled")) != want:
+        write("PATCH", "/api/hosts", {"uuid": h["uuid"], "isDisabled": want}, f"«{h.get('remark')}» ({', '.join(names[x] for x in own)}, напрямую) -> {'выключен' if want else 'включён'}")
 have_auto = None
 for h in hosts or []:
     rm = h.get("remark") or ""

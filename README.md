@@ -37,6 +37,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `setup-auto.sh` | «Автовыбор» (проверка скачиванием 64 КБ), Split RU на хостах, xmux, перевод мостов из `vnext` в плоский формат; привязка нод к хостам (у входа каскада — вход и выход); банки, Ozon, WB, Авито, VK, Яндекс, mos.ru и nalog.gov.ru напрямую с устройства (они считают IP хостинга VPN-ом) |
 | `fix-reality-fp.sh` | отпечаток TLS на хостах/мостах (Reality на Xray ≥ 26.9.8 требует X25519MLKEM768) |
 | `node-diag.sh` | прогон сайтов через Xray с конфигом ноды — нода или клиент |
+| `youtube-mode.sh` | YouTube с **российского входа через zapret** (без рекламы); если zapret не справляется — сам уходит на выход и сам возвращается. После `on`: `rw-youtube status / exit / auto / next / retest / remove` |
 | `exit-ip.sh` | выход со **второго IPv4**: клиенты подключаются к основному адресу, сайты и «проверки IP» видят второй; входящие на второй закрыты (`status`, `revert`) |
 | `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP (`all` — весь трафик через WARP, `selected` — обратно), смена WARP-аккаунта |
 | `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
@@ -90,6 +91,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `KEEP_V6_OUT` | `1` — не переводить выход каскада на IPv4 |
 | `NODE_NAME`, `NODE_DOMAIN` | имя ноды в панели, домен ноды |
 | `BRIDGE_ANS` | мост BRIDGE_IN на выходе: `y`/`n` |
+| `EXIT_ROLE` | выход с мостом: `1` только каскад (без прямых хостов), `2` ещё и клиенты напрямую |
+| `BRIDGE_PEERS` | IP входов, которым доступен мост (IPv4 и IPv6 через пробел; `any` — всем). Позже: `rw-bridge-peers add/del/list` на выходе |
+| `YT_ZAPRET` | вход: YouTube через zapret `y`/`n` |
 | `CDN_PUBLIC_DOMAIN`, `CDN_HOST_NAME` | Yandex CDN (пусто — без CDN), имя CDN-хоста |
 | `WARP_ANS`, `WARP_DOMAINS`, `WARP_LICENSE`, `WARP_RETRY` | WARP `0/1/2`, свой список, ключ WARP+, что делать при чужой стране |
 | `SS_ANS` | маскировка Reality: `1` self-steal, `2` SNI-донор |
@@ -115,7 +119,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 
 | Скрипт | Параметры |
 |---|---|
-| `setup-auto.sh` | `KEEP_XHTTP_VISIBLE`, `PROBE_URL` |
+| `setup-auto.sh` | `CASCADE_ONLY` (`FI-01,PL-01` или `all` — выключить прямые хосты выходов), `DIRECT_ON` (включить обратно), `KEEP_XHTTP_VISIBLE`, `PROBE_URL` |
+| `youtube-mode.sh` | `PROFILE_UUID`, `ZAPRET_TAG`, `YT_VIDEO_URL` (доп. адрес для проверки видео) |
 | `exit-ip.sh` | `EXIT_IP`, `PROFILE_UUID`; команда первым аргументом: `apply` / `status` / `revert` |
 | `panel-cleanup.sh` | `YES` (без подтверждения), `KEEP_DEFAULT_PROFILE=0`, `KEEP_BRIDGE=1` |
 | `node-update.sh` | `REBOOT` (`1`/`0`), `SKIP_APT`, `SKIP_VNEXT_CHECK`, `NODE_DIR` |
