@@ -298,7 +298,7 @@ def v4(a):
 uuid = os.environ["RW_PROFILE"]
 if not uuid:
     ips = set(os.environ["RW_IPS"].split())
-    mine = [n for n in lst(api("GET", "/api/nodes"), "nodes") if v4(n.get("address", "")) & ips and (n.get("configProfile") or {}).get("activeConfigProfileUuid")]
+    mine = [n for n in lst(api("GET", "/api/nodes"), "nodes") if not n.get("name", "").endswith("-LTE") and v4(n.get("address", "")) & ips and (n.get("configProfile") or {}).get("activeConfigProfileUuid")]
     if len(mine) != 1: sys.exit("  Не нашёл в панели ноду с адресом этого сервера. Укажи профиль: --profile-uuid UUID")
     uuid = mine[0]["configProfile"]["activeConfigProfileUuid"]
 prof = api("GET", f"/api/config-profiles/{uuid}"); cfg = prof["config"]; before = json.dumps(cfg, sort_keys=True)

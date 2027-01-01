@@ -38,6 +38,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 | `fix-reality-fp.sh` | отпечаток TLS на хостах/мостах (Reality на Xray ≥ 26.9.8 требует X25519MLKEM768) |
 | `node-diag.sh` | прогон сайтов через Xray с конфигом ноды — нода или клиент |
 | `youtube-mode.sh` | YouTube с **российского входа через zapret** (без рекламы); если zapret не справляется — сам уходит на выход и сам возвращается. После `on`: `rw-youtube status / exit / auto / next / retest / remove` |
+| `lte-limit.sh` | вход: **месячный лимит трафика на LTE** (Yandex CDN), отдельно на каждом входе. LTE выносится во вторую ноду на том же сервере; перебравший клиент теряет только LTE до 1 числа. После `on --lte-gb 50`: `rw-lte status / limit ГБ / user ИМЯ ГБ / off` |
 | `exit-ip.sh` | выход со **второго IPv4**: клиенты подключаются к основному адресу, сайты и «проверки IP» видят второй; входящие на второй закрыты (`status`, `revert`) |
 | `warp-domains.sh`, `warp-rotate.sh` | список доменов WARP (`all` — весь трафик через WARP, `selected` — обратно), смена WARP-аккаунта |
 | `direct-ipv4.sh` | выход только по IPv4, если IPv6 у сервера сломан |
@@ -121,6 +122,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/qellyka/remnawave-installer/
 |---|---|
 | `setup-auto.sh` | `CASCADE_ONLY` (`FI-01,PL-01` или `all` — выключить прямые хосты выходов), `DIRECT_ON` (включить обратно), `KEEP_XHTTP_VISIBLE`, `PROBE_URL` |
 | `youtube-mode.sh` | `PROFILE_UUID`, `ZAPRET_TAG`, `YT_VIDEO_URL` (доп. адрес для проверки видео) |
+| `lte-limit.sh` | `LTE_GB`, `PANEL_IP` (по умолчанию — IP, уже разрешённый для основной ноды) |
 | `exit-ip.sh` | `EXIT_IP`, `PROFILE_UUID`; команда первым аргументом: `apply` / `status` / `revert` |
 | `panel-cleanup.sh` | `YES` (без подтверждения), `KEEP_DEFAULT_PROFILE=0`, `KEEP_BRIDGE=1` |
 | `node-update.sh` | `REBOOT` (`1`/`0`), `SKIP_APT`, `SKIP_VNEXT_CHECK`, `NODE_DIR` |
