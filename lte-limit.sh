@@ -96,6 +96,7 @@ lte-limit.sh — месячный лимит трафика на LTE (Yandex CDN
   status                кто сколько потратил с 1 числа
   limit ГБ              общий лимит на клиента
   user ИМЯ ГБ|default   свой лимит для одного клиента (0 — без лимита)
+  сквад lte-unlimited   добавь клиента в него в панели — и он без лимита на всех входах
   off                   убрать: LTE снова на основной ноде, без лимита
 EOF
 }
@@ -135,12 +136,17 @@ def usage():
     d = datetime.datetime.now(datetime.timezone.utc).date()
     r = api("POST", f"bandwidth-stats/nodes/usage?start={d.replace(day=1)}&end={d}", {"nodesUuids": [C["node"]]})
     return {u["id"]: u["totalBytes"] for n in r["nodes"] for u in n["users"]}
-def lim(u): return C.get("users", {}).get(u["username"], C["gb"])
+UNLIM = "lte-unlimited"   # кто в этом скваде — без лимита на всех входах
+def free(u): return any(q["name"] == UNLIM for q in u.get("activeInternalSquads") or [])
+def lim(u): return 0 if free(u) else C.get("users", {}).get(u["username"], C["gb"])
+def unlim():
+    if any(q["name"] == UNLIM for q in squads()): return
+    api("POST", "internal-squads", {"name": UNLIM, "inbounds": []}); print(f"  В панели создан сквад «{UNLIM}»: кто в нём — без лимита LTE.")
 def plan():
     us, used = users(), usage(); add, rem, rows = [], [], []
     for u in us:
         sq = {s["uuid"] for s in u.get("activeInternalSquads") or []}
-        client = bool(sq & set(C["src"])); g = lim(u); b = used.get(u["id"], 0); over = g > 0 and b >= g * GB
+        client = free(u) or bool(sq & set(C["src"])); g = lim(u); b = used.get(u["id"], 0); over = g > 0 and b >= g * GB
         has = C["squad"] in sq
         if client and not over and not has: add.append(u)
         if has and (over or not client): rem.append(u)
@@ -219,7 +225,7 @@ def drop():
 def status():
     rows = sorted(plan()[2], reverse=True); g = C["gb"]
     print(f"  LTE на {C['main_name']}: " + (f"{g:g} ГБ на клиента в месяц" if g else "без лимита") + ", сброс 1 числа")
-    shown = [r for r in rows if r[0] >= 1024 ** 2 or r[1] in C.get("users", {})]
+    shown = [r for r in rows if r[0] >= 1024 ** 2 or r[1] in C.get("users", {}) or not r[2]] if g else [r for r in rows if r[0] >= 1024 ** 2]
     for b, name, l, over in shown: print(f"    {name:<36} {b / GB:8.2f} из " + (f"{l:g} ГБ" if l else "∞") + ("   закрыт до 1 числа" if over else ""))
     print(f"    остальные клиенты ({len(rows) - len(shown)}) LTE в этом месяце не пользовались")
 def num(s):
@@ -236,7 +242,7 @@ try:
         else: us[a[1]] = num(a[2])
         save(C); sync(); print("  Готово.")
     elif a[0] == "get": print(C.get(a[1], ""))
-    else: {"create": create, "wait": wait, "switch": switch, "unsquad": unsquad, "resquad": resquad, "unswitch": unswitch, "drop": drop, "status": status}[a[0]]()
+    else: {"create": create, "wait": wait, "switch": switch, "unsquad": unsquad, "resquad": resquad, "unswitch": unswitch, "drop": drop, "status": status, "unlim": unlim}[a[0]]()
 except ApiErr as e: sys.exit(f"  {e}")
 PYEOF
 }
@@ -370,7 +376,8 @@ teardown() {  # порядок важен: сначала вернуть кли�
 cmd_on() {
   local gb="${LTE_GB:-}"
   if [[ -s "$CONF" ]] && [[ "$(py get ready)" == True ]]; then
-    [[ -n "$gb" ]] && py limit "$gb"; ok "Уже включено."; py status; return
+    install_self; py unlim   # заодно обновляем сам скрипт
+    [[ -n "$gb" ]] && py limit "$gb"; ok "Уже включено, скрипт обновлён."; py status; return
   fi
   [[ -s "$CONF" ]] && { warn "Прошлая установка не закончилась — убираю её."; teardown || die "Не убрал остатки — см. выше."; }
   [[ -n "$gb" ]] || { rw_ask gb LTE_GB || read -rp "  Сколько ГБ LTE в месяц на клиента [50]: " gb; gb="${gb:-50}"; }
@@ -415,6 +422,7 @@ import json, sys
 c = json.load(open(sys.argv[1])); c["ready"] = True; c.pop("secret", None); json.dump(c, open(sys.argv[1], "w"), ensure_ascii=False, indent=1)
 PY
   systemctl enable --now rw-lte-sync.timer >/dev/null 2>&1
+  py unlim || warn "Сквад lte-unlimited не создан — повтори on."
   ok "Лимит LTE включён: $gb ГБ на клиента в месяц."
   py status
   echo "  Посмотреть расход: rw-lte status · сменить лимит: rw-lte limit 100 · убрать: rw-lte off"
