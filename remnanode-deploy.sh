@@ -1030,7 +1030,7 @@ def api(method, path):
         d = json.loads(r.read().decode() or "{}"); return d.get("response", d)
 mode, addrs = sys.argv[1], [a for a in sys.argv[2:] if a]
 nodes = api("GET", "/api/nodes"); nodes = nodes.get("nodes", nodes) if isinstance(nodes, dict) else nodes
-hit = next((n for n in nodes or [] if n.get("address") in addrs), None)
+hit = next((n for n in nodes or [] if n.get("address") in addrs and not str(n.get("name", "")).endswith("-LTE")), None)
 if not hit: sys.exit(0)
 prof = (hit.get("configProfile") or {}).get("activeConfigProfileUuid") or ""
 if mode == "find":
@@ -1067,6 +1067,16 @@ if prof:
                     except Exception: pass
     except Exception as e:
         print(f"служебные сущности моста: {e}", file=sys.stderr)
+# LTE-нода от lte-limit.sh (если вход переехал на другой сервер): хосты, сквад, нода, профиль.
+lte = next((n for n in nodes if n.get("name") == f"{hit.get('name')}-LTE"[:30]), None)
+if lte:
+    lp = (lte.get("configProfile") or {}).get("activeConfigProfileUuid")
+    sq = api("GET", "/api/internal-squads"); sq = sq.get("internalSquads", sq) if isinstance(sq, dict) else sq
+    gone = [f"/api/hosts/{h['uuid']}" for h in hosts or [] if (h.get("inbound") or {}).get("configProfileUuid") == lp]
+    gone += [f"/api/internal-squads/{q['uuid']}" for q in sq or [] if q.get("name") == f"lte-{hit.get('name')}"[:30]]
+    for p in gone + [f"/api/nodes/{lte['uuid']}"] + ([f"/api/config-profiles/{lp}"] if lp else []):
+        try: api("DELETE", p)
+        except Exception as e: print(f"LTE-нода: {e}", file=sys.stderr)
 api("DELETE", f"/api/nodes/{hit['uuid']}")
 if prof:
     try: api("DELETE", f"/api/config-profiles/{prof}")
@@ -1082,6 +1092,10 @@ if [[ -n "$OLD_NODE" ]]; then
   flush_input
   { rw_ask _del REINSTALL || read -rp "${Q}Удалить старую ноду и поставить заново? [y/N]: " _del; }
   is_yes "$_del" || die "Отменено: нода с этим адресом уже есть в панели."
+  if [[ -x /usr/local/sbin/rw-lte && -s /etc/rw-lte/conf.json ]]; then
+    log "Здесь включён лимит LTE — снимаю (после установки включи снова: lte-limit.sh on)."
+    /usr/local/sbin/rw-lte off || die "Не снял лимит LTE — выполни rw-lte off и запусти снова."
+  fi
   python3 "$WORK_DIR/existing.py" delete "$PUBLIC_IP" "$NODE_DOMAIN" || die "Не смог удалить старую ноду — удали её в панели вручную."
   ok "Старая нода «$_on_name» удалена из панели."
 fi
@@ -1103,7 +1117,7 @@ b = data.get("response", data)
 squads = b.get("internalSquads") if isinstance(b, dict) else b
 if isinstance(b, dict) and squads is None: squads = b.get("data", [])
 for s in (squads or []):
-    if str(s.get("name", "")).startswith("bridge-"): continue  # служебные сквады мостов
+    if str(s.get("name", "")).startswith(("bridge-", "lte-")): continue  # служебные сквады мостов и LTE
     n = len(s.get("inbounds") or [])
     print(f"{s['uuid']}|{s.get('name','?')}|{n}")
 SQEOF
@@ -2648,7 +2662,7 @@ else:
         for s in (squads or []):
             if SQUAD_MODE == "PICK" and s["uuid"] not in SQUAD_UUIDS:
                 continue
-            if str(s.get("name", "")).startswith("bridge-"):
+            if str(s.get("name", "")).startswith(("bridge-", "lte-")):
                 continue  # служебный сквад моста — только сервисный юзер
             cur = [ib["uuid"] if isinstance(ib, dict) else ib for ib in (s.get("inbounds") or [])]
             merged = list(dict.fromkeys(cur + squad_uuids))

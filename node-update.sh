@@ -143,6 +143,11 @@ elif [[ -f "$NODE_DIR/docker-compose.yml" || -f "$NODE_DIR/compose.yml" ]]; then
   ( cd "$NODE_DIR" && docker compose pull -q && docker compose up -d ) >/tmp/node-update-docker.log 2>&1 \
     && ok "Нода перезапущена на свежем образе." \
     || { warn "docker compose не отработал — см. /tmp/node-update-docker.log"; tail -5 /tmp/node-update-docker.log; }
+  # вторая нода под LTE (lte-limit.sh) — на тот же образ
+  if [[ -f /opt/remnanode-lte/docker-compose.yml ]]; then
+    ( cd /opt/remnanode-lte && docker compose pull -q && docker compose up -d ) >>/tmp/node-update-docker.log 2>&1 \
+      && ok "LTE-нода обновлена." || warn "LTE-нода не обновилась — см. /tmp/node-update-docker.log"
+  fi
   CNAME="$(cd "$NODE_DIR" && docker compose ps --format '{{.Name}}' 2>/dev/null | head -1)"
   if [[ -n "$CNAME" ]]; then
     for _ in 1 2 3 4 5 6; do
